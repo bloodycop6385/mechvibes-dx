@@ -11,6 +11,9 @@ pub fn TitleBar() -> Element {
     let window = use_window();
     let window_drag = window.clone();
     let update_info = use_update_info();
+    // Read at render time, never inside a memo: the language memo this reads is
+    // what re-renders the bar when the language changes.
+    let strings = crate::i18n::use_strings();
 
     // Get current version for display
     let current_version = crate::utils::constants::APP_VERSION;
@@ -23,7 +26,7 @@ pub fn TitleBar() -> Element {
     let minimize_to_tray = move |_| {
         // Hide the window to system tray
         WINDOW_MANAGER.hide();
-        println!("🔽 Window minimized to system tray");
+        crate::always_print!("🔽 Window minimized to system tray");
     };
 
     // Function to close application
@@ -57,27 +60,21 @@ pub fn TitleBar() -> Element {
           // Update notification (separate from draggable area)
           if let Some(update) = update_info.clone() {
             if update.update_available {
-              div { 
+              div {
                 class: "tooltip tooltip-bottom ml-2",
-                "data-tip": "New version {update.latest_version} available!",
-                if let Some(url) = &update.download_url {
-                  button { 
-                    class: "btn btn-success btn-xs",
-                    onclick: {
-                      let url = url.clone();
-                      move |_| {
-                        println!("🔗 Opening update URL: {}", url);
-                        // Open URL in default browser
-                        if let Err(e) = open::that(&url) {
-                          eprintln!("Failed to open URL: {}", e);
-                        } else {
-                          println!("✅ Successfully opened URL: {}", url);
-                        }
-                      }
-                    },
-                    Download { class: "w-3 h-3" }
-                    "{update.latest_version}"
-                  }
+                "data-tip": crate::i18n::fill(strings.chrome.new_version_available, &[&update.latest_version]),
+                button {
+                  class: "btn btn-success btn-xs",
+                  // Notification only: this routes to Settings, where the
+                  // single install control lives. It deliberately no longer
+                  // opens the raw .exe in a browser - that would bypass the
+                  // SHA256 verification the in-app path performs, and on
+                  // Linux/macOS there is no installable asset to open at all.
+                  onclick: move |_| {
+                    crate::libs::routes::navigate("/settings");
+                  },
+                  Download { class: "w-3 h-3" }
+                  "{update.latest_version}"
                 }
               }
             }
@@ -85,7 +82,7 @@ pub fn TitleBar() -> Element {
           // Minimize to taskbar button
           div {
             class: "tooltip tooltip-bottom",
-            "data-tip": "Minimize",
+            "data-tip": "{strings.chrome.minimize}",
             button {
               class: "p-1.5 rounded-box hover:bg-neutral/70 text-base-content/70 hover:text-neutral-content transition-colors",
               onclick: minimize,
@@ -95,7 +92,7 @@ pub fn TitleBar() -> Element {
           // Minimize to tray button
           div {
             class: "tooltip tooltip-bottom",
-            "data-tip": "Hide to tray",
+            "data-tip": "{strings.chrome.hide_to_tray}",
             button {
               class: "p-1.5 rounded-box hover:bg-neutral/70 text-base-content/70 hover:text-neutral-content transition-colors",
               onclick: minimize_to_tray,
@@ -103,10 +100,10 @@ pub fn TitleBar() -> Element {
             }
           }
           // Close button
-          div { class: "tooltip tooltip-bottom", "data-tip": "Quit",
+          div { class: "tooltip tooltip-bottom", "data-tip": "{strings.chrome.quit}",
             button {
               class: "p-1.5 rounded-box hover:bg-error text-base-content/70 hover:text-error-content transition-colors",
-              title: "Close",
+              title: "{strings.common.close}",
               onclick: close,
               X { class: "w-4 h-4" }
             }

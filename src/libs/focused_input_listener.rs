@@ -1,8 +1,37 @@
+use crossbeam_channel::Sender;
 use device_query::{ DeviceQuery, DeviceState, Keycode };
 use std::collections::HashSet;
-use std::sync::{ mpsc::Sender, Arc, Mutex };
+use std::sync::{ Arc, Mutex };
 use std::thread;
 use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+fn macos_device_state_with_permission_checks(
+    is_trusted: impl FnOnce() -> bool,
+    request_trust: impl FnOnce() -> bool,
+) -> Option<DeviceState> {
+    if is_trusted() || request_trust() {
+        // DeviceState is a stateless handle on macOS. Constructing it directly
+        // avoids DeviceState::new(), which always performs another prompted AX
+        // check and panics when access has not been granted yet.
+        Some(DeviceState)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_device_state() -> Option<DeviceState> {
+    use macos_accessibility_client::accessibility::{
+        application_is_trusted,
+        application_is_trusted_with_prompt,
+    };
+
+    macos_device_state_with_permission_checks(
+        application_is_trusted,
+        application_is_trusted_with_prompt,
+    )
+}
 
 /// Maps device_query Keycode to our standardized key code format (same as rdev)
 fn map_device_query_keycode(key: Keycode) -> &'static str {
@@ -128,8 +157,26 @@ pub fn start_focused_keyboard_listener(
     is_focused: Arc<Mutex<bool>>,
 ) {
     thread::spawn(move || {
-        println!("🎮 Starting focused keyboard listener (device_query polling)...");
+        crate::always_print!("🎮 Starting focused keyboard listener (device_query polling)...");
         
+        // Without Accessibility there is nothing to poll yet. Wait for it instead
+        // of ending the thread, so granting it in System Settings starts the
+        // listener without a restart.
+        #[cfg(target_os = "macos")]
+        let device_state = match macos_device_state() {
+            Some(device_state) => device_state,
+            None => {
+                crate::always_print!(
+                    "🔐 Accessibility is not granted: focused keyboard polling starts when it is"
+                );
+                crate::libs::permissions::wait_for_accessibility();
+                crate::always_print!("🔐 Accessibility granted: starting focused keyboard polling");
+                // A stateless handle on macOS, as in `macos_device_state`.
+                DeviceState
+            }
+        };
+
+        #[cfg(not(target_os = "macos"))]
         let device_state = DeviceState::new();
         let mut prev_keys: HashSet<Keycode> = HashSet::new();
 
@@ -141,7 +188,7 @@ pub fn start_focused_keyboard_listener(
 
             // Log focus state every 5 seconds for debugging
             if last_focus_log.elapsed().as_secs() >= 5 {
-                println!("🔍 [device_query] Focus state: {}, polling active: {}",
+                crate::always_print!("🔍 [device_query] Focus state: {}, polling active: {}",
                     if focused { "FOCUSED" } else { "UNFOCUSED" },
                     focused);
                 last_focus_log = std::time::Instant::now();
@@ -183,3 +230,40 @@ pub fn start_focused_keyboard_listener(
     });
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::macos_device_state_with_permission_checks;
+    use std::cell::Cell;
+
+    #[test]
+    fn trusted_launch_does_not_request_accessibility_again() {
+        let requested = Cell::new(false);
+
+        let state = macos_device_state_with_permission_checks(
+            || true,
+            || {
+                requested.set(true);
+                false
+            },
+        );
+
+        assert!(state.is_some());
+        assert!(!requested.get());
+    }
+
+    #[test]
+    fn missing_permission_requests_once_without_panicking() {
+        let request_count = Cell::new(0);
+
+        let state = macos_device_state_with_permission_checks(
+            || false,
+            || {
+                request_count.set(request_count.get() + 1);
+                false
+            },
+        );
+
+        assert!(state.is_none());
+        assert_eq!(request_count.get(), 1);
+    }
+}

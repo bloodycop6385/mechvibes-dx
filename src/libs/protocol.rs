@@ -1,6 +1,9 @@
 use std::env;
 use std::process::Command;
-use crate::utils::constants::{ APP_PROTOCOL, APP_PROTOCOL_URL, APP_NAME, APP_NAME_LOWERCASE };
+use crate::utils::constants::{ APP_PROTOCOL, APP_NAME };
+
+#[cfg(target_os = "linux")]
+use crate::utils::constants::APP_NAME_LOWERCASE;
 
 #[allow(dead_code)]
 /// Register the mechvibes:// protocol for the application
@@ -8,7 +11,7 @@ use crate::utils::constants::{ APP_PROTOCOL, APP_PROTOCOL_URL, APP_NAME, APP_NAM
 pub fn register_protocol() -> Result<(), Box<dyn std::error::Error>> {
     let exe_path = env::current_exe()?;
     let exe_path_str = exe_path.to_string_lossy();
-    println!("🔗 Registering {}// protocol... {}", APP_PROTOCOL, exe_path_str); // Store formatted strings to avoid temporary value issues
+    crate::always_print!("🔗 Registering {}// protocol... {}", APP_PROTOCOL, exe_path_str); // Store formatted strings to avoid temporary value issues
     let icon_path = format!("\"{}\"", exe_path_str);
     let command_path = format!("\"{}\" \"%1\"", exe_path_str); // Registry commands to register the protocol
     let protocol_key = format!("HKCU\\Software\\Classes\\{}", APP_PROTOCOL);
@@ -29,19 +32,19 @@ pub fn register_protocol() -> Result<(), Box<dyn std::error::Error>> {
 
         if !output.status.success() {
             let error = String::from_utf8_lossy(&output.stderr);
-            eprintln!("❌ Registry command failed: {}", error);
+            crate::always_eprint!("❌ Registry command failed: {}", error);
         }
     }
 
-    println!("✅ Protocol {}// registered successfully", APP_PROTOCOL);
+    crate::always_print!("✅ Protocol {}// registered successfully", APP_PROTOCOL);
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 pub fn register_protocol() -> Result<(), Box<dyn std::error::Error>> {
-    println!("🍎 Protocol registration on macOS requires app bundle configuration in Info.plist");
-    println!("Add the following to your Info.plist:");
-    println!(
+    crate::always_print!("🍎 Protocol registration on macOS requires app bundle configuration in Info.plist");
+    crate::always_print!("Add the following to your Info.plist:");
+    crate::always_print!(
         r#"
 <key>CFBundleURLTypes</key>    <array>
         <dict>
@@ -60,19 +63,93 @@ pub fn register_protocol() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Whether this build has to register `mechvibes://` itself: only an
+/// AppImage, since every other Linux install comes with its desktop file.
+#[cfg(target_os = "linux")]
+pub fn should_self_register() -> bool {
+    appimage_file().is_some()
+}
+
+/// The AppImage this process runs from. `$APPIMAGE` alone is not enough:
+/// every child process inherits it, so the `.deb` started from a terminal
+/// inside some other AppImage would see that one's path. It only counts when
+/// this executable really runs from an AppImage mount, and names a real file.
+#[cfg(target_os = "linux")]
+pub fn appimage_file() -> Option<std::path::PathBuf> {
+    if !crate::state::paths::is_running_from_appimage() {
+        return None;
+    }
+    env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+}
+
+/// Quote `path` for a desktop file's `Exec` key, per the Desktop Entry spec:
+/// `"`, `` ` ``, `$` and `\` are escaped inside the quotes, then every `\` is
+/// doubled again by the string escaping of the value, and `%` becomes `%%`.
+/// `None` for a path with a line break, which would start a new key.
+#[cfg(any(target_os = "linux", test))]
+fn desktop_exec_quote(path: &str) -> Option<String> {
+    if path.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(c);
+            }
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    Some(quoted)
+}
+
+/// The type of a `.mvtheme` theme file, as `packaging/linux/mechvibes.xml`
+/// declares it.
+#[cfg(any(target_os = "linux", test))]
+const THEME_MIME_TYPE: &str = "application/x-mechvibes-theme";
+
+/// The shared-mime-info file that declares `THEME_MIME_TYPE`. The `.deb`
+/// ships the same file.
+#[cfg(any(target_os = "linux", test))]
+const THEME_MIME_XML: &str = include_str!("../../packaging/linux/mechvibes.xml");
+
+/// The icon of a theme file, named after `THEME_MIME_TYPE` as the icon spec
+/// asks. The `.deb` ships the same file.
+#[cfg(target_os = "linux")]
+const THEME_ICON_PNG: &[u8] = include_bytes!("../../packaging/linux/application-x-mechvibes-theme.png");
+
+/// Make an AppImage the handler for `mechvibes://` links and `.mvtheme` theme
+/// files.
+///
+/// The `.deb` declares the handler in its own desktop file. An AppImage
+/// installs nothing, so it writes a handler entry for the user each time it
+/// starts, pointing at the AppImage file itself: the path it runs from inside
+/// is a mount point that changes every launch. The entry is hidden from the
+/// app menu, which already has the AppImage or the package's own entry. The
+/// theme file type is declared for the user the same way.
 #[cfg(target_os = "linux")]
 pub fn register_protocol() -> Result<(), Box<dyn std::error::Error>> {
     use std::fs;
 
     let home = env::var("HOME")?;
-    let desktop_file_path = format!(
-        "{}/.local/share/applications/{}.desktop",
-        home,
-        APP_NAME_LOWERCASE
-    );
-    let exe_path = env::current_exe()?;
-
-    println!("🐧 Registering {}// protocol on Linux...", APP_PROTOCOL);
+    let entry_name = format!("{}-url-handler.desktop", APP_NAME_LOWERCASE);
+    let apps_dir = format!("{}/.local/share/applications", home);
+    let desktop_file_path = format!("{}/{}", apps_dir, entry_name);
+    let mime_dir = format!("{}/.local/share/mime", home);
+    let mime_packages_dir = format!("{}/packages", mime_dir);
+    let mime_file_path = format!("{}/{}.xml", mime_packages_dir, APP_NAME_LOWERCASE);
+    let icon_dir = format!("{}/.local/share/icons/hicolor/256x256/mimetypes", home);
+    let icon_path = format!("{}/{}.png", icon_dir, THEME_MIME_TYPE.replace('/', "-"));
+    let exe_path = appimage_file().ok_or("not an AppImage")?;
+    let exec = desktop_exec_quote(&exe_path.to_string_lossy()).ok_or(
+        "the AppImage path has a line break in it"
+    )?;
 
     let desktop_content = format!(
         r#"[Desktop Entry]
@@ -81,187 +158,99 @@ Comment=Mechanical keyboard sound simulator
 Exec={} %u
 Icon={}
 Type=Application
-MimeType=x-scheme-handler/{};
-Categories=AudioVideo;Utility;
+NoDisplay=true
+MimeType=x-scheme-handler/{};{};
 "#,
         APP_NAME,
-        exe_path.to_string_lossy(),
+        exec,
         APP_NAME_LOWERCASE,
-        APP_PROTOCOL
+        APP_PROTOCOL,
+        THEME_MIME_TYPE
     );
 
-    // Ensure the applications directory exists
-    let apps_dir = format!("{}/.local/share/applications", home);
-    fs::create_dir_all(&apps_dir)?;
-    fs::write(&desktop_file_path, desktop_content)?;
-
-    // Update desktop database
-    let _output = Command::new("update-desktop-database").arg(&apps_dir).output();
-
-    println!("✅ Protocol {}// registered successfully", APP_PROTOCOL);
-    Ok(())
-}
-
-/// Handle incoming protocol URLs
-pub fn handle_protocol_url(url: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if !url.starts_with(APP_PROTOCOL_URL) {
-        return Err("Invalid protocol URL".into());
+    // Each file is rewritten only when it changed, so an unchanged AppImage
+    // starts without touching the desktop or MIME databases.
+    let unchanged = |path: &str, content: &str| fs::read_to_string(path).ok().as_deref() == Some(content);
+    let entry_changed = !unchanged(desktop_file_path.as_str(), desktop_content.as_str());
+    let mime_changed = !unchanged(mime_file_path.as_str(), THEME_MIME_XML);
+    let icon_changed = fs::read(&icon_path).ok().as_deref() != Some(THEME_ICON_PNG);
+    if !entry_changed && !mime_changed && !icon_changed {
+        return Ok(());
     }
+    crate::always_print!("🐧 Registering {}// protocol and theme files on Linux...", APP_PROTOCOL);
 
-    let protocol_prefix_len = APP_PROTOCOL_URL.len();
-    let path = &url[protocol_prefix_len..]; // Remove protocol prefix
-    println!("🔗 Handling protocol URL: {}{}", APP_PROTOCOL_URL, path);
-
-    match path {
-        "open" | "" => {
-            println!("📱 Opening {} from protocol", APP_NAME);
-            // The app is already opening, so we just need to ensure it's focused
-            focus_window();
-        }
-        path if path.starts_with("install-soundpack/") => {
-            let soundpack_name = &path[18..];
-            println!("🔊 Installing soundpack from protocol: {}", soundpack_name);
-            install_soundpack_from_protocol(soundpack_name)?;
-        }
-        path if path.starts_with("import-theme/") => {
-            let theme_data = &path[13..];
-            println!("📥 Importing theme from protocol");
-            import_theme_from_protocol(theme_data)?;
-        }
-        _ => {
-            println!("❓ Unknown protocol path: {}", path);
-            return Err(format!("Unknown protocol path: {}", path).into());
-        }
+    // The entry first: links matter most.
+    if entry_changed {
+        fs::create_dir_all(&apps_dir)?;
+        fs::write(&desktop_file_path, desktop_content)?;
+        let _ = Command::new("update-desktop-database").arg(&apps_dir).output();
     }
-
-    Ok(())
-}
-
-/// Focus the application window (platform-specific)
-#[cfg(target_os = "windows")]
-fn focus_window() {
-    // On Windows, the window should automatically focus when the protocol is triggered
-    println!("🪟 Focusing window on Windows");
-}
-
-#[cfg(not(target_os = "windows"))]
-fn focus_window() {
-    println!("🖥️ Window focus handling for this platform not implemented");
-}
-
-fn install_soundpack_from_protocol(soundpack_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::state::config::AppConfig;
-    use std::fs;
-    use std::path::Path;
-
-    println!("📥 Installing soundpack: {}", soundpack_name);
-
-    // In a real implementation, this would download the soundpack from a remote source
-    // For testing purposes, we'll just check if it exists locally and add it to config
-
-    let app_root = std::env::current_dir()?;
-    let soundpacks_dir = app_root.join("soundpacks");
-    let soundpack_path = soundpacks_dir.join(soundpack_name);
-
-    if Path::new(&soundpack_path).exists() {
-        // Add to config
-        let mut config = AppConfig::load();
-        config.keyboard_soundpack = soundpack_name.to_string();
-        if let Err(e) = config.save() {
-            eprintln!("❌ Failed to save config with new soundpack: {}", e);
-            return Err(e.into());
+    // A MIME folder that cannot be written must not keep links from opening
+    // here, so its error waits until the defaults below are set. The MIME
+    // file is then tried again on the next start.
+    let mime_written = if mime_changed {
+        let written = fs::create_dir_all(&mime_packages_dir).and_then(|()| fs::write(&mime_file_path, THEME_MIME_XML));
+        if written.is_ok() {
+            // Best effort: a minimal system may not have shared-mime-info.
+            let _ = Command::new("update-mime-database").arg(&mime_dir).output();
         }
-        println!("✅ Installed and activated soundpack: {}", soundpack_name);
+        written
     } else {
-        // For real implementation, we would download it here
-        println!("⚠️ Soundpack not found locally: {}. Would download in production.", soundpack_name);
-        // Create a placeholder for testing
-        fs::create_dir_all(&soundpack_path)?;
-        fs::write(
-            soundpack_path.join("config.json"),
-            format!(r#"{{
-  "name": "Test Soundpack - {}",
-  "author": "Protocol Test",
-  "version": "1.0.0",
-  "key_define": {{
-    "default": "sound.ogg"
-  }}
-}}"#, soundpack_name)
-        )?;
-
-        // Create a placeholder sound file by copying from an existing soundpack
-        let source_sound = app_root.join("soundpacks").join("oreo").join("oreo.ogg");
-        let target_sound = soundpack_path.join("sound.ogg");
-
-        if source_sound.exists() {
-            fs::copy(source_sound, target_sound)?;
-        } else {
-            // Create an empty sound file if source doesn't exist
-            fs::write(soundpack_path.join("sound.ogg"), &[0u8; 1024])?;
-        }
-
-        // Update config to use the new soundpack
-        let mut config = AppConfig::load();
-        config.keyboard_soundpack = soundpack_name.to_string();
-        if let Err(e) = config.save() {
-            eprintln!("❌ Failed to save config with new soundpack: {}", e);
-            return Err(e.into());
-        }
-
-        println!("✅ Created and activated placeholder soundpack: {}", soundpack_name);
+        Ok(())
+    };
+    // Best effort too: without it a theme file just shows the generic icon.
+    if icon_changed {
+        let _ = fs::create_dir_all(&icon_dir).and_then(|()| fs::write(&icon_path, THEME_ICON_PNG));
     }
+    for mime_type in [format!("x-scheme-handler/{}", APP_PROTOCOL), THEME_MIME_TYPE.to_string()] {
+        let _ = Command::new("xdg-mime").args(["default", &entry_name, &mime_type]).output();
+    }
+    mime_written?;
 
+    crate::always_print!("✅ Protocol {}// and theme files registered successfully", APP_PROTOCOL);
     Ok(())
 }
 
-/// Import a theme from protocol URL (base64 encoded theme data)
-fn import_theme_from_protocol(theme_data: &str) -> Result<(), Box<dyn std::error::Error>> {
-    use crate::libs::theme::Theme;
-    use crate::state::config::AppConfig;
-    use crate::state::themes::CustomThemeData;
-    use crate::utils::theme::get_themes_config;
-    use chrono::Utc;
-    use std::time::{ SystemTime, UNIX_EPOCH };
 
-    println!("📥 Importing theme from protocol data");
+#[cfg(test)]
+mod tests {
+    use super::{ desktop_exec_quote, THEME_MIME_TYPE, THEME_MIME_XML };
 
-    // In a real implementation, this would decode the base64 data
-    // For testing purposes, we'll create a simple theme
-
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-
-    let theme_id = format!("imported-{}", timestamp);
-    let theme_name = if theme_data.is_empty() { "Imported Theme" } else { theme_data };
-
-    let mut themes_config = get_themes_config();
-
-    // Add new theme
-    let new_theme = CustomThemeData {
-        id: theme_id.clone(),
-        name: theme_name.to_string(),
-        description: "Imported via protocol URL".to_string(),
-        css: ".app-container { background-color: #202020; color: #ffffff; }".to_string(),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        is_built_in: false, // Mark as custom theme
-    };
-
-    // Add theme to custom_themes map
-    themes_config.custom_themes.insert(theme_id.clone(), new_theme);
-
-    // Save the themes config
-    if let Err(e) = themes_config.save() {
-        return Err(format!("Failed to save imported theme: {}", e).into());
+    /// File managers look a type's icon up by the name the MIME file gives,
+    /// which the icon spec derives from the type itself.
+    #[test]
+    fn the_theme_file_icon_is_named_after_its_type() {
+        let name = THEME_MIME_TYPE.replace('/', "-");
+        assert!(THEME_MIME_XML.contains(&format!("<icon name=\"{}\"/>", name)));
+        let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("packaging/linux/{}.png", name));
+        assert!(png.is_file(), "{}", png.display());
     }
 
-    // Set as current theme
-    let mut config = AppConfig::load();
-    config.theme = Theme::Custom(theme_id.clone());
-
-    if let Err(e) = config.save() {
-        return Err(format!("Failed to apply imported theme: {}", e).into());
+    /// The type the file manager matches must be the one each desktop entry
+    /// says it opens, and it must cover the extension the app writes.
+    #[test]
+    fn the_theme_file_type_is_declared_the_same_everywhere() {
+        assert!(THEME_MIME_XML.contains(&format!("<mime-type type=\"{}\">", THEME_MIME_TYPE)));
+        assert!(
+            THEME_MIME_XML.contains(
+                &format!("<glob pattern=\"*.{}\"/>", crate::utils::theme_share::FILE_EXTENSION)
+            )
+        );
+        let desktop = include_str!("../../mechvibes.desktop");
+        assert!(
+            desktop
+                .lines()
+                .any(|line| line.trim_end() == format!("MimeType=x-scheme-handler/mechvibes;{};", THEME_MIME_TYPE))
+        );
     }
 
-    println!("✅ Theme imported and applied: {}", theme_name);
-    Ok(())
+    #[test]
+    fn an_exec_path_is_quoted_and_escaped_for_a_desktop_file() {
+        assert_eq!(desktop_exec_quote("/home/me/Mechvibes.AppImage").as_deref(), Some("\"/home/me/Mechvibes.AppImage\""));
+        // `$` `"` `` ` `` take a backslash inside the quotes, which the value's
+        // own escaping doubles; `%` is doubled; `\` ends up as four.
+        assert_eq!(desktop_exec_quote("/a b/$x\"`%").as_deref(), Some(r#""/a b/\\$x\\"\\`%%""#));
+        assert_eq!(desktop_exec_quote(r"/a\b").as_deref(), Some(r#""/a\\\\b""#));
+        assert_eq!(desktop_exec_quote("/a\nExec=evil"), None);
+    }
 }

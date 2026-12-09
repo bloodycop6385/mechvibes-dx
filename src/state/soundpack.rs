@@ -51,6 +51,8 @@ impl Default for SoundpackOptions {
 // Key definition structure for V2 format
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KeyDefinition {
+    // Optional only in a "multi" pack, where a key without it plays its whole file.
+    #[serde(default)]
     pub timing: Vec<[f32; 2]>, // Array of [start_ms, end_ms] pairs
     #[serde(default)]
     pub audio_file: Option<String>, // For "multi" definition method
@@ -71,7 +73,7 @@ pub struct SoundPack {
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
-    pub audio_file: Option<String>, // Used only in "single" definition_method
+    pub audio_file: Option<String>, // "single": the file every key plays from; "multi": for keys that name none
     #[serde(default)]
     pub license: Option<String>,
     #[serde(default)]
@@ -144,25 +146,60 @@ impl SoundpackCache {
     pub fn load() -> Self {
         let cache_file = Self::cache_file();
         // Load metadata cache using data utilities
-        let cache = match
+        let mut cache = match
             data::load_json_from_file::<SoundpackCache>(std::path::Path::new(&cache_file))
         {
             Ok(cache) => {
-                println!(
+                crate::always_print!(
                     "📦 Loaded soundpack metadata cache with {} entries",
                     cache.soundpacks.len()
                 );
                 cache
             }
             Err(e) => {
-                eprintln!("⚠️  Failed to load cache file: {}", e);
+                crate::always_eprint!("⚠️  Failed to load cache file: {}", e);
                 Self::new()
             }
         };
 
-        // Auto-refresh on startup has been disabled to improve startup performance
-        // Cache will be refreshed manually via UI or when importing soundpacks
+        // Rescan when the cache is empty, or when the pack folders on disk are
+        // not the ones it lists. The second case is an update that ships a new
+        // built-in pack, or a pack folder added or removed by hand: without
+        // it the list stays as it was until the user presses Refresh.
+        let on_disk = Self::pack_ids_on_disk();
+        if cache.soundpacks.is_empty() || !Self::lists_exactly(&cache, &on_disk) {
+            crate::always_print!("🔄 Soundpack folders changed, refreshing the cache...");
+            cache.refresh_from_directory();
+            cache.save();
+        }
+
         cache
+    }
+
+    /// The ids `refresh_from_directory` would produce: one per entry in the
+    /// built-in and custom `keyboard/` and `mouse/` folders.
+    fn pack_ids_on_disk() -> std::collections::HashSet<String> {
+        let mut ids = std::collections::HashSet::new();
+        for root in [
+            paths::soundpacks::get_builtin_soundpacks_dir(),
+            paths::soundpacks::get_custom_soundpacks_dir(),
+        ] {
+            for kind in ["keyboard", "mouse"] {
+                let Ok(entries) = std::fs::read_dir(root.join(kind)) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        ids.insert(format!("{}/{}", kind, name));
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    fn lists_exactly(cache: &SoundpackCache, ids: &std::collections::HashSet<String>) -> bool {
+        cache.soundpacks.len() == ids.len() && ids.iter().all(|id| cache.soundpacks.contains_key(id))
     }
     pub fn new() -> Self {
         Self {
@@ -179,18 +216,18 @@ impl SoundpackCache {
         // Ensure parent directory exists
         if let Some(parent) = Path::new(&cache_file).parent() {
             if let Err(e) = path::ensure_directory_exists(parent) {
-                eprintln!("⚠️  Failed to create cache directory: {}", e);
+                crate::always_eprint!("⚠️  Failed to create cache directory: {}", e);
                 return;
             }
         }
 
         match data::save_json_to_file(self, std::path::Path::new(&cache_file)) {
             Ok(_) =>
-                println!(
+                crate::always_print!(
                     "💾 Saved soundpack metadata cache with {} entries",
                     self.soundpacks.len()
                 ),
-            Err(e) => eprintln!("⚠️  Failed to save metadata cache: {}", e),
+            Err(e) => crate::always_eprint!("⚠️  Failed to save metadata cache: {}", e),
         }
     }
 
@@ -199,7 +236,7 @@ impl SoundpackCache {
         self.soundpacks.insert(metadata.id.clone(), metadata);
     } // Refresh cache by scanning soundpacks directory
     pub fn refresh_from_directory(&mut self) {
-        println!("📂 Scanning soundpacks directories...");
+        crate::always_print!("📂 Scanning soundpacks directories...");
 
         self.soundpacks.clear(); // Clear all existing entries
 
@@ -207,7 +244,7 @@ impl SoundpackCache {
         let builtin_soundpacks_dir = paths::soundpacks::get_builtin_soundpacks_dir()
             .to_string_lossy()
             .to_string();
-        println!("📂 Scanning built-in soundpacks in: {}", builtin_soundpacks_dir);
+        crate::always_print!("📂 Scanning built-in soundpacks in: {}", builtin_soundpacks_dir);
         self.scan_soundpack_type(&builtin_soundpacks_dir, "keyboard", false);
         self.scan_soundpack_type(&builtin_soundpacks_dir, "mouse", true);
 
@@ -215,7 +252,7 @@ impl SoundpackCache {
         let custom_soundpacks_dir = paths::soundpacks::get_custom_soundpacks_dir()
             .to_string_lossy()
             .to_string();
-        println!("📂 Scanning custom soundpacks in: {}", custom_soundpacks_dir);
+        crate::always_print!("📂 Scanning custom soundpacks in: {}", custom_soundpacks_dir);
         self.scan_soundpack_type(&custom_soundpacks_dir, "keyboard", false);
         self.scan_soundpack_type(&custom_soundpacks_dir, "mouse", true);
 
@@ -228,7 +265,7 @@ impl SoundpackCache {
             .unwrap_or_default()
             .as_secs();
 
-        println!("📦 Loaded {} soundpacks metadata", self.soundpacks.len());
+        crate::always_print!("📦 Loaded {} soundpacks metadata", self.soundpacks.len());
     }
 
     // Update count based on current soundpacks in cache
@@ -249,31 +286,34 @@ impl SoundpackCache {
         self.count.keyboard = keyboard_count;
         self.count.mouse = mouse_count;
 
-        println!("📊 Updated count: {} keyboard, {} mouse soundpacks", keyboard_count, mouse_count);
+        crate::always_print!("📊 Updated count: {} keyboard, {} mouse soundpacks", keyboard_count, mouse_count);
     }
 
     fn scan_soundpack_type(&mut self, soundpacks_dir: &str, soundpack_type: &str, is_mouse: bool) {
         let type_dir = std::path::Path::new(soundpacks_dir).join(soundpack_type);
-        println!(
+        crate::always_print!(
             "📂 [CACHE DEBUG] Scanning {} soundpacks in: {}",
             soundpack_type,
             type_dir.display()
         );
+        crate::always_print!("   Directory exists: {}", type_dir.exists());
 
         if type_dir.exists() {
+            crate::always_print!("✅ Directory found, reading entries...");
+
             if let Ok(entries) = std::fs::read_dir(&type_dir) {
                 for entry in entries.filter_map(|e| e.ok()) {
                     if let Some(soundpack_name) = entry.file_name().to_str() {
                         let full_soundpack_id = format!("{}/{}", soundpack_type, soundpack_name);
-                        println!("🔍 [CACHE DEBUG] Processing soundpack: {}", full_soundpack_id);
+                        crate::always_print!("🔍 [CACHE DEBUG] Processing soundpack: {}", full_soundpack_id);
 
                         match soundpack::load_soundpack_metadata(&full_soundpack_id) {
                             Ok(metadata) => {
-                                println!("✅ [CACHE DEBUG] Successfully loaded metadata for: {}", full_soundpack_id);
+                                crate::always_print!("✅ [CACHE DEBUG] Successfully loaded metadata for: {}", full_soundpack_id);
                                 self.soundpacks.insert(full_soundpack_id, metadata);
                             }
                             Err(e) => {
-                                println!(
+                                crate::always_print!(
                                     "❌ [CACHE DEBUG] Failed to load {} metadata for {}: {}",
                                     soundpack_type,
                                     soundpack_name,
@@ -290,10 +330,15 @@ impl SoundpackCache {
                     }
                 }
             } else {
-                println!("⚠️ [CACHE DEBUG] Failed to read directory: {}", type_dir.display());
+                crate::always_print!("❌ [CACHE DEBUG] Failed to read directory: {}", type_dir.display());
             }
         } else {
-            println!("⚠️ [CACHE DEBUG] Directory does not exist: {}", type_dir.display());
+            crate::always_print!("⚠️ [CACHE DEBUG] Directory does not exist: {}", type_dir.display());
+            crate::always_print!("   Expected at: {}", type_dir.display());
+            if let Some(parent) = type_dir.parent() {
+                crate::always_print!("   Parent directory: {}", parent.display());
+                crate::always_print!("   Parent exists: {}", parent.exists());
+            }
         }
     }
 
@@ -324,5 +369,45 @@ impl SoundpackCache {
             last_error: Some(error),
         };
         self.soundpacks.insert(full_soundpack_id.to_string(), error_metadata);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn cache_with(ids: &[&str]) -> SoundpackCache {
+        let mut cache = SoundpackCache::new();
+        for id in ids {
+            cache.insert_error_metadata(id, id, String::new(), id.starts_with("mouse/"));
+        }
+        cache
+    }
+
+    fn set(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cache_listing_every_pack_folder_is_kept() {
+        let cache = cache_with(&["keyboard/eg-oreo", "mouse/ping"]);
+        assert!(SoundpackCache::lists_exactly(&cache, &set(&["keyboard/eg-oreo", "mouse/ping"])));
+    }
+
+    #[test]
+    fn a_new_pack_folder_makes_the_cache_stale() {
+        // An update that ships a new built-in pack must show it without the
+        // user pressing Refresh.
+        let cache = cache_with(&["keyboard/eg-oreo"]);
+        assert!(
+            !SoundpackCache::lists_exactly(&cache, &set(&["keyboard/eg-oreo", "keyboard/eg-oreo-classic"]))
+        );
+    }
+
+    #[test]
+    fn a_removed_pack_folder_makes_the_cache_stale() {
+        let cache = cache_with(&["keyboard/eg-oreo", "keyboard/gone"]);
+        assert!(!SoundpackCache::lists_exactly(&cache, &set(&["keyboard/eg-oreo"])));
     }
 }

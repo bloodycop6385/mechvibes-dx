@@ -1,7 +1,7 @@
 use super::path;
 use serde_json::{ Map, Value };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{ Path, PathBuf };
 
 /// Get the duration of an audio file in milliseconds using Symphonia
 fn get_audio_duration_ms(file_path: &str) -> Result<f64, Box<dyn std::error::Error>> {
@@ -39,7 +39,7 @@ fn get_duration_with_symphonia(file_path: &str) -> Result<f64, Box<dyn std::erro
 
     let probed = symphonia::default::get_probe().format(&hint, mss, &fmt_opts, &meta_opts)?;
 
-    let mut format = probed.format;
+    let format = probed.format;
 
     // Get the default track
     let track = format
@@ -71,12 +71,104 @@ fn get_duration_with_symphonia(file_path: &str) -> Result<f64, Box<dyn std::erro
     Ok(100.0)
 }
 
+/// Written into every converted config as `v1_conversion`, and raised when a
+/// change to the conversion is worth redoing for packs converted before it.
+///
+/// 2: the Windows keys, Home, End, Page Up/Down, Insert, Delete, Print
+/// Screen, Pause, right Ctrl and Alt, Menu and numpad Enter and = were read
+/// as numpad keys or other keys, so they played the wrong sound or none.
+pub const V1_CONVERSION: u64 = 2;
+
+/// Where `soundpack::load_soundpack_metadata` keeps a pack's V1 config before
+/// converting it in place.
+pub fn v1_backup_path(config_path: &Path) -> PathBuf {
+    let mut path = config_path.as_os_str().to_owned();
+    path.push(".v1.backup");
+    PathBuf::from(path)
+}
+
+/// The file a V1 "multi" pack's sounds are joined into.
+const CONCATENATED_AUDIO: &str = "concatenated_audio.wav";
+
+/// Converts a keyboard pack again from the V1 config kept next to it, when an
+/// older conversion wrote its config. Returns whether it did.
+///
+/// Only a config this converter wrote is redone: one without the V1 config
+/// next to it, or whose V1 config is for another pack (an install has since
+/// put a different pack in the folder), is left as it is.
+pub fn reconvert_outdated_v1_pack(config_path: &Path) -> Result<bool, String> {
+    let backup_path = v1_backup_path(config_path);
+    if !backup_path.is_file() {
+        return Ok(false);
+    }
+
+    let read_json = |path: &Path| -> Result<Value, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {}", path.display(), e))
+    };
+    let current_text = std::fs::read_to_string(config_path).map_err(|e| e.to_string())?;
+    let current: Value = serde_json::from_str(&current_text).map_err(|e| e.to_string())?;
+    if current.get("config_version").and_then(Value::as_str) != Some("2") {
+        return Ok(false);
+    }
+    if current.get("v1_conversion").and_then(Value::as_u64).unwrap_or(0) >= V1_CONVERSION {
+        return Ok(false);
+    }
+    let original = read_json(&backup_path)?;
+    if original.get("id") != current.get("id") || original.get("name") != current.get("name") {
+        return Ok(false);
+    }
+
+    let dir = config_path.parent().ok_or("a pack config has a folder")?;
+
+    // The joined audio of a "multi" pack is this converter's own output: the
+    // first conversion moved any file of the pack's by that name aside. Set it
+    // aside instead of letting the conversion keep a second copy of it.
+    let joined = dir.join(CONCATENATED_AUDIO);
+    let set_aside = dir.join(format!("{}.previous", CONCATENATED_AUDIO));
+    let is_multi = original.get("key_define_type").and_then(Value::as_str) == Some("multi");
+    let moved = is_multi && joined.is_file() && std::fs::rename(&joined, &set_aside).is_ok();
+
+    let result = convert_v1_to_v2(
+        &backup_path.to_string_lossy(),
+        &config_path.to_string_lossy(),
+        Some(&dir.to_string_lossy()),
+        false
+    ).map_err(|e| e.to_string());
+
+    match result {
+        Ok(()) => {
+            if moved {
+                let _ = std::fs::remove_file(&set_aside);
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            // Put the pack back as it was, so it plays as before.
+            let _ = std::fs::write(config_path, &current_text);
+            if moved {
+                let _ = std::fs::rename(&set_aside, &joined);
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Convert soundpack config from version 1 to version 2
 /// Uses comprehensive IOHook keycode mapping (supports all platforms)
+/// Converts a V1 soundpack config to V2 in place.
+///
+/// `is_mouse_pack` selects which table the V1 iohook codes are read through.
+/// It cannot be inferred from the config: V1 mouse packs were authored in the
+/// keyboard editor and are byte-for-byte keyboard configs, so only the folder
+/// they live in says what they are. Getting this wrong produces a pack that
+/// converts and loads without complaint and then never plays - see
+/// `create_iohook_to_mouse_button_mapping`.
 pub fn convert_v1_to_v2(
     v1_config_path: &str,
     output_path: &str,
-    soundpack_dir: Option<&str>
+    soundpack_dir: Option<&str>,
+    is_mouse_pack: bool
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Determine soundpack directory - use provided or infer from config path
     let soundpack_dir = if let Some(dir) = soundpack_dir {
@@ -111,6 +203,9 @@ pub fn convert_v1_to_v2(
         converted_config.insert("description".to_string(), description.clone());
     }
 
+    // V1 configs never carried an author and the format does not ask for one,
+    // so the field travels only when the input has it. Writing a stand-in name
+    // here would save an English word into the user's config.json.
     if let Some(author) = config.get("author") {
         converted_config.insert("author".to_string(), author.clone());
     }
@@ -121,6 +216,7 @@ pub fn convert_v1_to_v2(
 
     // Convert config_version to string format
     converted_config.insert("config_version".to_string(), Value::String("2".to_string()));
+    converted_config.insert("v1_conversion".to_string(), Value::from(V1_CONVERSION));
 
     if let Some(icon) = config.get("icon") {
         converted_config.insert("icon".to_string(), icon.clone());
@@ -173,11 +269,11 @@ pub fn convert_v1_to_v2(
             }
         }
 
-        println!("🔧 Found {} unique audio files in V1 multi method", audio_files_ordered.len());
+        crate::always_print!("🔧 Found {} unique audio files in V1 multi method", audio_files_ordered.len());
 
         // Create a concatenated audio file name
-        let concat_filename = "concatenated_audio.wav";
-        println!("🎵 Creating concatenated audio file: {}", concat_filename);
+        let concat_filename = CONCATENATED_AUDIO;
+        crate::always_print!("🎵 Creating concatenated audio file: {}", concat_filename);
 
         // Actually concatenate the audio files and get accurate timing
         let audio_file_info = match
@@ -189,7 +285,7 @@ pub fn convert_v1_to_v2(
         {
             Ok(timing_info) => timing_info,
             Err(e) => {
-                println!("❌ Failed to create concatenated audio file: {}", e);
+                crate::always_print!("❌ Failed to create concatenated audio file: {}", e);
                 return Err(format!("Audio concatenation failed: {}", e).into());
             }
         };
@@ -199,7 +295,7 @@ pub fn convert_v1_to_v2(
         // For V1 single method, use the main sound file
         let main_file = if let Some(sound) = config.get("sound") {
             if let Some(sound_str) = sound.as_str() {
-                println!("🎵 Using main audio file from V1 single method: {}", sound_str);
+                crate::always_print!("🎵 Using main audio file from V1 single method: {}", sound_str);
                 sound_str.to_string()
             } else {
                 return Err("Invalid sound field in V1 config".into());
@@ -227,7 +323,7 @@ pub fn convert_v1_to_v2(
             }
 
             if let Some(audio_file) = found_audio {
-                println!("🎵 Found audio file in directory: {}", audio_file);
+                crate::always_print!("🎵 Found audio file in directory: {}", audio_file);
                 audio_file
             } else {
                 return Err("No audio file found for single method conversion".into());
@@ -249,16 +345,37 @@ pub fn convert_v1_to_v2(
     converted_config.insert("options".to_string(), Value::Object(options)); // Convert "defines" to "definitions" with new format
     let mut definitions = Map::new();
     if let Some(defines) = config.get("defines").and_then(|d| d.as_object()) {
-        let key_mappings = create_iohook_to_web_key_mapping();
-        println!("🔧 Converting {} key definitions to new format (single method)", defines.len());
+        let key_mappings = if is_mouse_pack {
+            create_iohook_to_mouse_button_mapping()
+        } else {
+            create_iohook_to_web_key_mapping()
+        };
+        crate::always_print!("🔧 Converting {} key definitions to new format (single method)", defines.len());
         if v1_define_type == "multi" {
             // V1 multi method: defines contains IOHook code -> audio filename mappings
             // We need to create timing based on concatenated audio file offsets
-            println!("🔧 Processing V1 multi method defines");
+            crate::always_print!("🔧 Processing V1 multi method defines");
 
-            for (iohook_code, value) in defines {
-                if let Ok(iohook_num) = iohook_code.parse::<u32>() {
+            // Presses before releases, so a button's segments end up in that
+            // order regardless of how the JSON object was written. Within each
+            // group the code orders them, keeping the output stable.
+            let mut ordered: Vec<(&String, &Value)> = defines.iter().collect();
+            ordered.sort_by_key(|(code, _)| {
+                let (num, is_press) = iohook_code_and_press(code).unwrap_or((u32::MAX, true));
+                (!is_press, num)
+            });
+
+            for (iohook_code, value) in ordered {
+                if let Some((iohook_num, _)) = iohook_code_and_press(iohook_code) {
                     if let Some(key_name) = key_mappings.get(&iohook_num) {
+                        // The key's own code already gave it a sound (codes
+                        // are in order, and these come after every key's).
+                        if
+                            is_numpad_navigation_code(iohook_num) &&
+                            definitions.contains_key(key_name.as_str())
+                        {
+                            continue;
+                        }
                         if let Some(audio_filename) = value.as_str() {
                             if !audio_filename.is_empty() && audio_filename != "null" {
                                 let mut key_def = Map::new();
@@ -272,12 +389,12 @@ pub fn convert_v1_to_v2(
 
                                     // Special debug for Enter key
                                     if key_name == "Enter" {
-                                        println!("🔍 [ENTER DEBUG] Key: {}", key_name);
-                                        println!("🔍 [ENTER DEBUG] IOHook code: {}", iohook_num);
-                                        println!("🔍 [ENTER DEBUG] Audio file: {}", audio_filename);
-                                        println!("🔍 [ENTER DEBUG] Offset: {}ms", offset);
-                                        println!("🔍 [ENTER DEBUG] Duration: {}ms", duration);
-                                        println!("🔍 [ENTER DEBUG] End time: {}ms", end_time);
+                                        crate::always_print!("🔍 [ENTER DEBUG] Key: {}", key_name);
+                                        crate::always_print!("🔍 [ENTER DEBUG] IOHook code: {}", iohook_num);
+                                        crate::always_print!("🔍 [ENTER DEBUG] Audio file: {}", audio_filename);
+                                        crate::always_print!("🔍 [ENTER DEBUG] Offset: {}ms", offset);
+                                        crate::always_print!("🔍 [ENTER DEBUG] Duration: {}ms", duration);
+                                        crate::always_print!("🔍 [ENTER DEBUG] End time: {}ms", end_time);
 
                                         // Check concatenated audio file duration
                                         let concat_path =
@@ -287,9 +404,9 @@ pub fn convert_v1_to_v2(
                                                 &concat_path
                                             )
                                         {
-                                            println!("🔍 [ENTER DEBUG] Concatenated audio duration: {}ms", concat_duration);
+                                            crate::always_print!("🔍 [ENTER DEBUG] Concatenated audio duration: {}ms", concat_duration);
                                             if end_time > concat_duration {
-                                                println!(
+                                                crate::always_print!(
                                                     "❌ [ENTER DEBUG] ERROR: End time ({}) > Concat duration ({})",
                                                     end_time,
                                                     concat_duration
@@ -311,10 +428,31 @@ pub fn convert_v1_to_v2(
                                             ]
                                         )
                                     ];
-                                    key_def.insert("timing".to_string(), Value::Array(timing));
+                                    key_def.insert("timing".to_string(), Value::Array(timing.clone()));
 
-                                    definitions.insert(key_name.clone(), Value::Object(key_def));
-                                    println!(
+                                    // Append rather than replace. A V1 mouse pack defines each
+                                    // button twice - "1" for the press and "01" for the release -
+                                    // and both land on the same button here, so inserting would
+                                    // drop one of the two sounds. V2 timing is a list of segments
+                                    // precisely so a button can carry both.
+                                    match definitions.get_mut(key_name.as_str()) {
+                                        Some(Value::Object(existing)) => {
+                                            if
+                                                let Some(Value::Array(segments)) = existing.get_mut(
+                                                    "timing"
+                                                )
+                                            {
+                                                segments.extend(timing);
+                                            }
+                                        }
+                                        _ => {
+                                            definitions.insert(
+                                                key_name.clone(),
+                                                Value::Object(key_def)
+                                            );
+                                        }
+                                    }
+                                    crate::always_print!(
                                         "   ✅ Key '{}' -> {} [offset: {}ms, end: {}ms]",
                                         key_name,
                                         audio_filename,
@@ -322,24 +460,37 @@ pub fn convert_v1_to_v2(
                                         end_time
                                     );
                                 } else {
-                                    println!("   ⚠️ No offset found for audio file: {}", audio_filename);
+                                    crate::always_print!("   ⚠️ No offset found for audio file: {}", audio_filename);
                                 }
                             } else {
-                                println!("   ⚠️ Key IOHook {} has empty/null audio file", iohook_code);
+                                crate::always_print!("   ⚠️ Key IOHook {} has empty/null audio file", iohook_code);
                             }
                         }
                     } else {
-                        println!("   ⚠️ No key mapping found for IOHook code: {}", iohook_code);
+                        crate::always_print!("   ⚠️ No key mapping found for IOHook code: {}", iohook_code);
                     }
                 }
             }
         } else {
             // V1 single method: defines contains IOHook code -> timing array mappings
-            println!("🔧 Processing V1 single method defines");
+            crate::always_print!("🔧 Processing V1 single method defines");
 
-            for (iohook_code, value) in defines {
-                if let Ok(iohook_num) = iohook_code.parse::<u32>() {
+            // Main keys before the Num Lock off codes, so a key both define
+            // keeps its own sound whatever order the JSON was written in.
+            let mut ordered: Vec<(&String, &Value)> = defines.iter().collect();
+            ordered.sort_by_key(|(code, _)| {
+                iohook_code_and_press(code).map(|(num, _)| is_numpad_navigation_code(num))
+            });
+
+            for (iohook_code, value) in ordered {
+                if let Some((iohook_num, _)) = iohook_code_and_press(iohook_code) {
                     if let Some(key_name) = key_mappings.get(&iohook_num) {
+                        if
+                            is_numpad_navigation_code(iohook_num) &&
+                            definitions.contains_key(key_name.as_str())
+                        {
+                            continue;
+                        }
                         let mut key_def = Map::new();
 
                         // For single method, use timing from defines
@@ -349,7 +500,9 @@ pub fn convert_v1_to_v2(
                                 let duration = timing_array[1].as_f64().unwrap_or(100.0) as f32;
                                 let end = start + duration;
 
-                                // Create timing array with keydown and keyup
+                                // One segment, played on keydown only, as Mechvibes 2
+                                // played it. The clip was recorded as one press, so it
+                                // is never split into a press and a release half.
                                 let timing = vec![
                                     Value::Array(
                                         vec![
@@ -365,10 +518,10 @@ pub fn convert_v1_to_v2(
                                 key_def.insert("timing".to_string(), Value::Array(timing));
 
                                 definitions.insert(key_name.clone(), Value::Object(key_def));
-                                println!("   ✅ Key '{}' -> timing [{}, {}]", key_name, start, end);
+                                crate::always_print!("   ✅ Key '{}' -> timing [{}, {}]", key_name, start, end);
                             }
                         } else {
-                            println!("   ⚠️ Key '{}' has invalid timing format", key_name);
+                            crate::always_print!("   ⚠️ Key '{}' has invalid timing format", key_name);
                         }
                     }
                 }
@@ -382,274 +535,52 @@ pub fn convert_v1_to_v2(
     let output_json = serde_json::to_string_pretty(&converted_config)?;
     std::fs::write(output_path, output_json)?;
 
-    println!("✅ Successfully converted V1 to V2 config");
-    println!("📁 Output written to: {}", output_path);
+    crate::always_print!("✅ Successfully converted V1 to V2 config");
+    crate::always_print!("📁 Output written to: {}", output_path);
 
     Ok(())
 }
 
-/// Convert V2 config from multi method to single method
-/// This ensures all V2 configs use the single method format
-pub fn convert_v2_multi_to_single(
-    config_path: &str,
-    soundpack_dir: &str
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!("🔄 Converting V2 multi method to single method...");
-
-    // Read the existing V2 config
-    let content = std::fs::read_to_string(config_path)?;
-    let mut config: Value = serde_json::from_str(&content)?;
-
-    // Check if this is already single method
-    if let Some(definition_method) = config.get("definition_method").and_then(|v| v.as_str()) {
-        if definition_method == "single" {
-            println!("✅ Already using single method, no conversion needed");
-            return Ok(());
-        }
+/// Move an existing file aside before something overwrites it, returning
+/// where it went (or `None` if there was nothing there).
+///
+/// Conversion writes `concatenated_audio.wav` into the soundpack folder under
+/// a fixed name. If the pack already ships a file by that name it is the
+/// author's own audio, and a re-run would destroy it with no way back. An
+/// existing `.bak` is not clobbered either - the first one is the pristine
+/// original, later ones are already-generated output.
+pub fn back_up_existing_file(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
     }
 
-    println!("🔧 Converting from multi method to single method");
-
-    // Analyze audio files used in definitions to find the most common one
-    let mut audio_file_usage = std::collections::HashMap::new();
-    if let Some(definitions) = config.get("definitions").and_then(|d| d.as_object()) {
-        for (key_name, key_def) in definitions {
-            if let Some(key_obj) = key_def.as_object() {
-                if let Some(audio_file) = key_obj.get("audio_file").and_then(|v| v.as_str()) {
-                    *audio_file_usage.entry(audio_file.to_string()).or_insert(0) += 1;
-                    println!("🔍 Key '{}' uses audio file: {}", key_name, audio_file);
-                }
-            }
-        }
-    }
-    // Find the most commonly used audio file
-    let main_audio_file = if
-        let Some((audio_file, count)) = audio_file_usage.iter().max_by_key(|(_, count)| *count)
-    {
-        println!("🎵 Most used audio file: {} (used by {} keys)", audio_file, count);
-        audio_file.clone()
-    } else {
-        // Fallback: find any audio file in the directory
-        let audio_extensions = ["ogg", "mp3", "wav", "flac"];
-        let mut found_audio = None;
-
-        if let Ok(entries) = std::fs::read_dir(soundpack_dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                if let Some(filename) = entry.file_name().to_str() {
-                    let filename_lower = filename.to_lowercase();
-                    for ext in &audio_extensions {
-                        if filename_lower.ends_with(&format!(".{}", ext)) {
-                            found_audio = Some(filename.to_string());
-                            break;
-                        }
-                    }
-                    if found_audio.is_some() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        found_audio.ok_or("No audio file found in soundpack directory")?
+    let base = {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".bak");
+        PathBuf::from(name)
     };
 
-    println!("🎵 Using main audio file for single method: {}", main_audio_file);
+    let mut target = base.clone();
+    let mut attempt = 1;
+    while target.exists() {
+        let mut name = base.as_os_str().to_os_string();
+        name.push(format!(".{}", attempt));
+        target = PathBuf::from(name);
+        attempt += 1;
 
-    // Update config to single method
-    config
-        .as_object_mut()
-        .unwrap()
-        .insert("definition_method".to_string(), Value::String("single".to_string()));
-
-    config
-        .as_object_mut()
-        .unwrap()
-        .insert("audio_file".to_string(), Value::String(main_audio_file.clone()));
-
-    // Convert definitions from multi to single format
-    if
-        let Some(definitions) = config
-            .get("definitions")
-            .and_then(|d| d.as_object())
-            .cloned()
-    {
-        let mut new_definitions = serde_json::Map::new();
-
-        for (key_name, key_def) in definitions {
-            if let Some(key_obj) = key_def.as_object() {
-                let mut new_key_def = serde_json::Map::new();
-
-                // Check if this key was using the main audio file
-                let key_audio_file = key_obj
-                    .get("audio_file")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-
-                if key_audio_file == main_audio_file {
-                    // This key uses the main audio file, keep its timing
-                    if let Some(timing) = key_obj.get("timing") {
-                        new_key_def.insert("timing".to_string(), timing.clone());
-                        println!("✅ Key '{}' kept timing (uses main audio file)", key_name);
-                    } else {
-                        // Create default timing for the whole audio file
-                        let audio_path = format!("{}/{}", soundpack_dir, main_audio_file);
-                        let duration = get_audio_duration_ms(&audio_path).unwrap_or(100.0);
-
-                        let timing = vec![
-                            Value::Array(
-                                vec![
-                                    Value::Number(serde_json::Number::from_f64(0.0).unwrap()),
-                                    Value::Number(serde_json::Number::from_f64(duration).unwrap())
-                                ]
-                            )
-                        ];
-                        new_key_def.insert("timing".to_string(), Value::Array(timing));
-                        println!("⚠️ Key '{}' got default timing (no timing specified)", key_name);
-                    }
-
-                    new_definitions.insert(key_name, Value::Object(new_key_def));
-                } else if !key_audio_file.is_empty() {
-                    // This key uses a different audio file, we'll skip it in single method
-                    println!(
-                        "⚠️ Key '{}' uses different audio file '{}', skipping in single method conversion",
-                        key_name,
-                        key_audio_file
-                    );
-                } else {
-                    // No audio_file specified, create default timing
-                    let audio_path = format!("{}/{}", soundpack_dir, main_audio_file);
-                    let duration = get_audio_duration_ms(&audio_path).unwrap_or(100.0);
-
-                    let timing = vec![
-                        Value::Array(
-                            vec![
-                                Value::Number(serde_json::Number::from_f64(0.0).unwrap()),
-                                Value::Number(serde_json::Number::from_f64(duration).unwrap())
-                            ]
-                        )
-                    ];
-                    new_key_def.insert("timing".to_string(), Value::Array(timing));
-                    println!("⚠️ Key '{}' got default timing (no audio_file specified)", key_name);
-                    new_definitions.insert(key_name, Value::Object(new_key_def));
-                }
-            }
-        }
-
-        config
-            .as_object_mut()
-            .unwrap()
-            .insert("definitions".to_string(), Value::Object(new_definitions));
-    }
-
-    // Write the converted config back
-    let output_json = serde_json::to_string_pretty(&config)?;
-    std::fs::write(config_path, output_json)?;
-
-    println!("✅ Successfully converted to single method");
-    Ok(())
-}
-
-/// Concatenate multiple audio files into one file
-fn concatenate_audio_files(
-    audio_files: &[(String, f64)], // (filename, duration)
-    soundpack_dir: &str,
-    output_filename: &str
-) -> Result<(), Box<dyn std::error::Error>> {
-    println!("🔧 Concatenating {} audio files...", audio_files.len());
-
-    let mut all_samples = Vec::new();
-    let mut sample_rate = 44100u32; // Default sample rate
-    let mut channels = 2u16; // Default to stereo
-
-    for (i, (filename, _duration)) in audio_files.iter().enumerate() {
-        let file_path = format!("{}/{}", soundpack_dir, filename);
-        println!("   📁 Loading audio file {}/{}: {}", i + 1, audio_files.len(), filename);
-
-        if !Path::new(&file_path).exists() {
-            println!("   ⚠️ Audio file not found, skipping: {}", file_path);
-            continue;
-        }
-
-        // Load audio file using Symphonia
-        match load_audio_file_samples(&file_path) {
-            Ok((samples, file_channels, file_sample_rate)) => {
-                // Use the first file's format as reference
-                if i == 0 {
-                    sample_rate = file_sample_rate;
-                    channels = file_channels;
-                    println!("   🎵 Using format: {}Hz, {} channels", sample_rate, channels);
-                }
-
-                // Convert to target format if needed
-                let converted_samples = if
-                    file_sample_rate != sample_rate ||
-                    file_channels != channels
-                {
-                    println!(
-                        "   🔄 Converting from {}Hz {} channels to {}Hz {} channels",
-                        file_sample_rate,
-                        file_channels,
-                        sample_rate,
-                        channels
-                    );
-                    convert_audio_format(
-                        &samples,
-                        file_channels,
-                        file_sample_rate,
-                        channels,
-                        sample_rate
-                    )
-                } else {
-                    samples
-                };
-
-                // Special debug for Enter audio file
-                if filename == "SPMEnter.wav" {
-                    let actual_duration_ms =
-                        ((converted_samples.len() as f64) /
-                            ((sample_rate as f64) * (channels as f64))) *
-                        1000.0;
-                    println!("🔍 [ENTER CONCAT DEBUG] File: {}", filename);
-                    println!("🔍 [ENTER CONCAT DEBUG] Samples: {}", converted_samples.len());
-                    println!("🔍 [ENTER CONCAT DEBUG] Sample rate: {}Hz", sample_rate);
-                    println!("🔍 [ENTER CONCAT DEBUG] Channels: {}", channels);
-                    println!(
-                        "🔍 [ENTER CONCAT DEBUG] Actual duration: {:.2}ms",
-                        actual_duration_ms
-                    );
-                    println!(
-                        "🔍 [ENTER CONCAT DEBUG] Current position in concat: {:.2}ms",
-                        ((all_samples.len() as f64) / ((sample_rate as f64) * (channels as f64))) *
-                            1000.0
-                    );
-                }
-
-                all_samples.extend(&converted_samples);
-                println!("   ✅ Added {} samples from {}", converted_samples.len(), filename);
-            }
-            Err(e) => {
-                println!("   ❌ Failed to load {}: {}", filename, e);
-                // Continue with other files
-            }
+        if attempt > 100 {
+            return Err(format!("too many backups already exist next to {}", path.display()));
         }
     }
 
-    if all_samples.is_empty() {
-        return Err("No audio samples were loaded".into());
-    } // Save concatenated audio file
-    let output_path = format!("{}/{}", soundpack_dir, output_filename);
-    save_audio_file(&all_samples, channels, sample_rate, &output_path)?;
+    // Copy rather than rename: the file being backed up may still be needed as
+    // an input, and a rename would pull it out from under the conversion.
+    std::fs
+        ::copy(path, &target)
+        .map_err(|e| format!("failed to back up {} to {}: {}", path.display(), target.display(), e))?;
 
-    let final_duration_ms =
-        ((all_samples.len() as f64) / ((sample_rate as f64) * (channels as f64))) * 1000.0;
-
-    println!("✅ Successfully concatenated audio to: {}", output_path);
-    println!("🎵 Total samples: {}, Duration: {:.2}ms", all_samples.len(), final_duration_ms);
-
-    // Special debug output for comparison
-    println!("🔍 [CONCAT FINAL DEBUG] Final concatenated duration: {:.2}ms", final_duration_ms);
-
-    Ok(())
+    crate::always_print!("🗄️  Backed up existing {} to {}", path.display(), target.display());
+    Ok(Some(target))
 }
 
 /// Concatenate multiple audio files and return timing information
@@ -659,7 +590,7 @@ fn concatenate_audio_files_with_timing(
     soundpack_dir: &str,
     output_filename: &str
 ) -> Result<std::collections::HashMap<String, (f64, f64)>, Box<dyn std::error::Error>> {
-    println!("🔧 Concatenating {} audio files with timing...", audio_files.len());
+    crate::always_print!("🔧 Concatenating {} audio files with timing...", audio_files.len());
 
     let mut all_samples = Vec::new();
     let mut sample_rate = 44100u32; // Default sample rate
@@ -668,10 +599,10 @@ fn concatenate_audio_files_with_timing(
 
     for (i, filename) in audio_files.iter().enumerate() {
         let file_path = format!("{}/{}", soundpack_dir, filename);
-        println!("   📁 Loading audio file {}/{}: {}", i + 1, audio_files.len(), filename);
+        crate::always_print!("   📁 Loading audio file {}/{}: {}", i + 1, audio_files.len(), filename);
 
         if !Path::new(&file_path).exists() {
-            println!("   ⚠️ Audio file not found, skipping: {}", file_path);
+            crate::always_print!("   ⚠️ Audio file not found, skipping: {}", file_path);
             continue;
         }
 
@@ -686,12 +617,7 @@ fn concatenate_audio_files_with_timing(
                 if i == 0 {
                     sample_rate = file_sample_rate;
                     channels = file_channels;
-                    println!("   🎵 Using format: {}Hz, {} channels", sample_rate, channels);
-                    // Recalculate offset for first file with correct sample rate
-                    let corrected_offset =
-                        ((all_samples.len() as f64) / ((sample_rate as f64) * (channels as f64))) *
-                        1000.0;
-                    // Update if needed
+                    crate::always_print!("   🎵 Using format: {}Hz, {} channels", sample_rate, channels);
                 }
 
                 // Convert to target format if needed
@@ -699,7 +625,7 @@ fn concatenate_audio_files_with_timing(
                     file_sample_rate != sample_rate ||
                     file_channels != channels
                 {
-                    println!(
+                    crate::always_print!(
                         "   🔄 Converting from {}Hz {} channels to {}Hz {} channels",
                         file_sample_rate,
                         file_channels,
@@ -728,18 +654,18 @@ fn concatenate_audio_files_with_timing(
 
                 // Special debug for Enter audio file
                 if filename == "SPMEnter.wav" {
-                    println!("🔍 [ENTER TIMING DEBUG] File: {}", filename);
-                    println!("🔍 [ENTER TIMING DEBUG] Offset: {:.2}ms", current_offset_ms);
-                    println!("🔍 [ENTER TIMING DEBUG] Duration: {:.2}ms", actual_duration_ms);
-                    println!(
+                    crate::always_print!("🔍 [ENTER TIMING DEBUG] File: {}", filename);
+                    crate::always_print!("🔍 [ENTER TIMING DEBUG] Offset: {:.2}ms", current_offset_ms);
+                    crate::always_print!("🔍 [ENTER TIMING DEBUG] Duration: {:.2}ms", actual_duration_ms);
+                    crate::always_print!(
                         "🔍 [ENTER TIMING DEBUG] End time: {:.2}ms",
                         current_offset_ms + actual_duration_ms
                     );
-                    println!("🔍 [ENTER TIMING DEBUG] Samples: {}", converted_samples.len());
+                    crate::always_print!("🔍 [ENTER TIMING DEBUG] Samples: {}", converted_samples.len());
                 }
 
                 all_samples.extend(&converted_samples);
-                println!(
+                crate::always_print!(
                     "   ✅ Added {} samples from {} (offset: {:.2}ms, duration: {:.2}ms)",
                     converted_samples.len(),
                     filename,
@@ -748,7 +674,7 @@ fn concatenate_audio_files_with_timing(
                 );
             }
             Err(e) => {
-                println!("   ❌ Failed to load {}: {}", filename, e);
+                crate::always_print!("   ❌ Failed to load {}: {}", filename, e);
                 // Continue with other files
             }
         }
@@ -758,29 +684,32 @@ fn concatenate_audio_files_with_timing(
         return Err("No audio samples were loaded".into());
     }
 
-    // Save concatenated audio file
+    // Save concatenated audio file. Anything already sitting at this name is
+    // the pack author's own audio; preserve it before overwriting, and abort
+    // rather than destroy it if that cannot be done.
     let output_path = format!("{}/{}", soundpack_dir, output_filename);
+    back_up_existing_file(Path::new(&output_path))?;
     save_audio_file(&all_samples, channels, sample_rate, &output_path)?;
 
     let final_duration_ms =
         ((all_samples.len() as f64) / ((sample_rate as f64) * (channels as f64))) * 1000.0;
 
-    println!("✅ Successfully concatenated audio to: {}", output_path);
-    println!("🎵 Total samples: {}, Final duration: {:.2}ms", all_samples.len(), final_duration_ms);
+    crate::always_print!("✅ Successfully concatenated audio to: {}", output_path);
+    crate::always_print!("🎵 Total samples: {}, Final duration: {:.2}ms", all_samples.len(), final_duration_ms);
 
     // Debug output for Enter file timing
     if let Some((offset, duration)) = timing_info.get("SPMEnter.wav") {
-        println!(
+        crate::always_print!(
             "🔍 [FINAL TIMING DEBUG] SPMEnter.wav: offset={:.2}ms, duration={:.2}ms, end={:.2}ms",
             offset,
             duration,
             offset + duration
         );
-        println!("🔍 [FINAL TIMING DEBUG] Concatenated total: {:.2}ms", final_duration_ms);
+        crate::always_print!("🔍 [FINAL TIMING DEBUG] Concatenated total: {:.2}ms", final_duration_ms);
         if offset + duration > final_duration_ms {
-            println!("❌ [FINAL TIMING DEBUG] ERROR: End time exceeds total duration!");
+            crate::always_print!("❌ [FINAL TIMING DEBUG] ERROR: End time exceeds total duration!");
         } else {
-            println!("✅ [FINAL TIMING DEBUG] Timing looks correct!");
+            crate::always_print!("✅ [FINAL TIMING DEBUG] Timing looks correct!");
         }
     }
 
@@ -865,42 +794,81 @@ fn load_audio_file_samples(
     Ok((samples, channels, sample_rate))
 }
 
-/// Convert audio format (sample rate and channel count)
-fn convert_audio_format(
+/// Convert interleaved PCM to a target channel count and sample rate.
+///
+/// Both conversions are real. Skipping the rate conversion and returning the
+/// raw samples would silently mislabel them: the concatenated output carries a
+/// single declared sample rate, so a 22050Hz clip left untouched inside a
+/// 44100Hz file plays back at double speed - one octave up.
+///
+/// Channels are converted first so the resampler operates on frames that
+/// already have the destination layout.
+pub(crate) fn convert_audio_format(
     samples: &[f32],
     from_channels: u16,
     from_sample_rate: u32,
     to_channels: u16,
     to_sample_rate: u32
 ) -> Vec<f32> {
-    // Simple conversion - just handle channel conversion for now
-    // Sample rate conversion would require more complex resampling
-
     if from_channels == to_channels && from_sample_rate == to_sample_rate {
         return samples.to_vec();
     }
 
-    // Convert channels
-    let channel_converted = if from_channels == 1 && to_channels == 2 {
-        // Mono to stereo: duplicate each sample
-        samples
+    let channel_converted = convert_channels(samples, from_channels, to_channels);
+
+    if from_sample_rate == to_sample_rate {
+        return channel_converted;
+    }
+
+    crate::libs::audio::resampler::resample_interleaved(
+        &channel_converted,
+        to_channels.max(1),
+        from_sample_rate,
+        to_sample_rate
+    )
+}
+
+/// Remap interleaved PCM from `from_channels` to `to_channels`, preserving the
+/// frame count. Layouts beyond mono/stereo are folded down by averaging every
+/// source frame, then re-spread - crude, but it keeps the frame count (and so
+/// the duration) honest instead of passing through a buffer whose interleaving
+/// no longer matches the declared channel count.
+fn convert_channels(samples: &[f32], from_channels: u16, to_channels: u16) -> Vec<f32> {
+    let from = from_channels.max(1) as usize;
+    let to = to_channels.max(1) as usize;
+
+    if from == to {
+        return samples.to_vec();
+    }
+
+    if from == 1 && to == 2 {
+        // Mono to stereo: duplicate each sample into both channels.
+        return samples
             .iter()
-            .flat_map(|&sample| vec![sample, sample])
-            .collect()
-    } else if from_channels == 2 && to_channels == 1 {
-        // Stereo to mono: average each pair
-        samples
+            .flat_map(|&sample| [sample, sample])
+            .collect();
+    }
+
+    if from == 2 && to == 1 {
+        // Stereo to mono: average each pair.
+        return samples
             .chunks(2)
             .map(|chunk| {
                 if chunk.len() == 2 { (chunk[0] + chunk[1]) / 2.0 } else { chunk[0] }
             })
-            .collect()
-    } else {
-        samples.to_vec()
-    };
+            .collect();
+    }
 
-    // For now, ignore sample rate conversion (would need proper resampling)
-    channel_converted
+    // General case: average each source frame down to one value, then write
+    // that value to every destination channel.
+    let mut out = Vec::with_capacity((samples.len() / from) * to);
+    for frame in samples.chunks(from) {
+        let mono = frame.iter().sum::<f32>() / (frame.len() as f32);
+        for _ in 0..to {
+            out.push(mono);
+        }
+    }
+    out
 }
 
 /// Save audio samples to file
@@ -933,6 +901,64 @@ fn save_audio_file(
 
 /// Create comprehensive IOHook to Web API key mapping
 /// Supports all platforms (Windows, Linux, macOS)
+/// Mouse-pack equivalent of [`create_iohook_to_web_key_mapping`].
+///
+/// Mechvibes V1 had no mouse packs of its own, so the ones the community
+/// built were authored in the keyboard editor: the left button was recorded
+/// against iohook code 1, the right against 2, the middle/scroll against 3.
+/// Run through the keyboard table those become `Escape`, `Digit1` and
+/// `Digit2`, which no mouse event ever produces - the runtime emits
+/// `MouseLeft`/`MouseRight`/`MouseMiddle` - so the converted pack loaded
+/// cleanly and then sat silent.
+///
+/// The file names inside those packs are what pin the meaning down: code 1
+/// carries `left-up.mp3`/`left-down.mp3`, code 2 `right-*`, code 3
+/// `scroll-*`.
+/// Splits a V1 `defines` key into its iohook code and whether it is the press
+/// or the release.
+///
+/// V1 mouse packs encode the release as the same code with a leading zero:
+/// Model O by Yes ships `"1"`/`"2"` for the left and right press and
+/// `"01"`/`"02"` for their releases. `"01".parse::<u32>()` is 1, so parsing
+/// the key directly makes the release indistinguishable from the press, and
+/// one of the two overwrites the other in the definitions map.
+///
+/// A leading zero only means this for a multi-character key, so `"0"` itself
+/// and ordinary codes like `"10"` are read normally.
+fn iohook_code_and_press(define_key: &str) -> Option<(u32, bool)> {
+    let is_press = !(define_key.len() > 1 && define_key.starts_with('0'));
+    let code = define_key.parse::<u32>().ok()?;
+    Some((code, is_press))
+}
+
+fn create_iohook_to_mouse_button_mapping() -> HashMap<u32, String> {
+    let mut mapping = HashMap::new();
+    mapping.insert(1, "MouseLeft".to_string());
+    mapping.insert(2, "MouseRight".to_string());
+    mapping.insert(3, "MouseMiddle".to_string());
+    mapping
+}
+
+/// The numpad keys with Num Lock off, which play as the key each one stands
+/// for. A pack that defines both codes keeps the main key's sound.
+const NUMPAD_NAVIGATION_CODES: &[(u32, &str)] = &[
+    (60999, "Home"), // VC_KP_HOME = 0xEE47
+    (61000, "ArrowUp"), // VC_KP_UP = 0xEE48
+    (61001, "PageUp"), // VC_KP_PAGE_UP = 0xEE49
+    (61003, "ArrowLeft"), // VC_KP_LEFT = 0xEE4B
+    (61004, "Clear"), // VC_KP_CLEAR = 0xEE4C
+    (61005, "ArrowRight"), // VC_KP_RIGHT = 0xEE4D
+    (61007, "End"), // VC_KP_END = 0xEE4F
+    (61008, "ArrowDown"), // VC_KP_DOWN = 0xEE50
+    (61009, "PageDown"), // VC_KP_PAGE_DOWN = 0xEE51
+    (61010, "Insert"), // VC_KP_INSERT = 0xEE52
+    (61011, "Delete"), // VC_KP_DELETE = 0xEE53
+];
+
+fn is_numpad_navigation_code(code: u32) -> bool {
+    NUMPAD_NAVIGATION_CODES.iter().any(|(c, _)| *c == code)
+}
+
 fn create_iohook_to_web_key_mapping() -> HashMap<u32, String> {
     let mut mapping = HashMap::new();
 
@@ -1050,12 +1076,27 @@ fn create_iohook_to_web_key_mapping() -> HashMap<u32, String> {
     mapping.insert(125, "IntlYen".to_string()); // VC_YEN = 0x007D
     mapping.insert(126, "NumpadComma".to_string()); // VC_KP_COMMA = 0x007E
 
-    // Extended keys (proper extended scancode values)
-    // Extended numpad and control keys
-    mapping.insert(3637, "NumpadDivide".to_string()); // VC_KP_DIVIDE = 0x0E35
+    // Extended keys, as Mechvibes 2 recorded them (0x0Exx, its keycodes.js).
+    // These are the codes in every V1 pack: Mechvibes 2 played the Windows
+    // key, Home, Insert and the rest from exactly these numbers.
+    mapping.insert(3597, "NumpadEqual".to_string()); // VC_KP_EQUALS = 0x0E0D
     mapping.insert(3612, "NumpadEnter".to_string()); // VC_KP_ENTER = 0x0E1C
-    mapping.insert(3597, "ControlRight".to_string()); // VC_CONTROL_R = 0x0E1D
-    mapping.insert(3645, "NumpadEquals".to_string()); // VC_KP_EQUALS = 0x0E0D    // Navigation cluster - using CORRECT 0xE0xx values (fixed from incorrect mapping)
+    mapping.insert(3613, "ControlRight".to_string()); // VC_CONTROL_R = 0x0E1D
+    mapping.insert(3637, "NumpadDivide".to_string()); // VC_KP_DIVIDE = 0x0E35
+    mapping.insert(3639, "PrintScreen".to_string()); // VC_PRINTSCREEN = 0x0E37
+    mapping.insert(3640, "AltRight".to_string()); // VC_ALT_R = 0x0E38
+    mapping.insert(3653, "Pause".to_string()); // VC_PAUSE = 0x0E45
+    mapping.insert(3655, "Home".to_string()); // VC_HOME = 0x0E47
+    mapping.insert(3657, "PageUp".to_string()); // VC_PAGE_UP = 0x0E49
+    mapping.insert(3663, "End".to_string()); // VC_END = 0x0E4F
+    mapping.insert(3665, "PageDown".to_string()); // VC_PAGE_DOWN = 0x0E51
+    mapping.insert(3666, "Insert".to_string()); // VC_INSERT = 0x0E52
+    mapping.insert(3667, "Delete".to_string()); // VC_DELETE = 0x0E53
+    mapping.insert(3675, "MetaLeft".to_string()); // VC_META_L = 0x0E5B
+    mapping.insert(3676, "MetaRight".to_string()); // VC_META_R = 0x0E5C
+    mapping.insert(3677, "ContextMenu".to_string()); // VC_CONTEXT_MENU = 0x0E5D
+
+    // The same keys in the 0xE0xx range some other iohook builds report
     mapping.insert(57399, "PrintScreen".to_string()); // VC_PRINTSCREEN = 0xE037 = 57399
     mapping.insert(58437, "Pause".to_string()); // VC_PAUSE = 0xE045 = 57413 (keeping old for compatibility)
     mapping.insert(57415, "Home".to_string()); // VC_HOME = 0xE047 = 57415
@@ -1104,37 +1145,11 @@ fn create_iohook_to_web_key_mapping() -> HashMap<u32, String> {
     mapping.insert(58444, "Clear".to_string()); // VC_CLEAR = 0xE04C (alternate)
     mapping.insert(58470, "IntlBackslash".to_string()); // VC_LESSER_GREATER = 0xE046
 
-    // Legacy compatibility mappings for V1 configs and alternative implementations
-    // These handle cases where different IOHook implementations use different ranges
-
-    // Alternative numpad mappings (some implementations use these ranges)
-    mapping.insert(3597, "NumLock".to_string()); // Alternative range
-    mapping.insert(3612, "NumpadDivide".to_string()); // Alternative range
-    mapping.insert(3613, "NumpadMultiply".to_string()); // Alternative range
-    mapping.insert(3639, "Numpad7".to_string()); // Alternative range
-    mapping.insert(3640, "Numpad8".to_string()); // Alternative range
-    mapping.insert(3653, "Numpad9".to_string()); // Alternative range
-    mapping.insert(3655, "NumpadAdd".to_string()); // Alternative range
-    mapping.insert(3657, "Numpad4".to_string()); // Alternative range
-    mapping.insert(3663, "Numpad5".to_string()); // Alternative range
-    mapping.insert(3665, "Numpad6".to_string()); // Alternative range
-    mapping.insert(3666, "Numpad1".to_string()); // Alternative range
-    mapping.insert(3667, "Numpad2".to_string()); // Alternative range
-    mapping.insert(3675, "Numpad3".to_string()); // Alternative range
-    mapping.insert(3676, "NumpadEnter".to_string()); // Alternative range
-    mapping.insert(3677, "Numpad0".to_string()); // Alternative range
-
-    // Alternative extended key mappings for broader compatibility
-    mapping.insert(60999, "Insert".to_string()); // V1 compatibility
-    mapping.insert(61000, "Delete".to_string()); // V1 compatibility
-    mapping.insert(61001, "Home".to_string()); // V1 compatibility
-    mapping.insert(61003, "End".to_string()); // V1 compatibility
-    mapping.insert(61005, "PageUp".to_string()); // V1 compatibility
-    mapping.insert(61007, "PageDown".to_string()); // V1 compatibility
-    mapping.insert(61008, "PrintScreen".to_string()); // V1 compatibility
-    mapping.insert(61009, "ScrollLock".to_string()); // V1 compatibility
-    mapping.insert(61010, "Pause".to_string()); // V1 compatibility
-    mapping.insert(61011, "NumpadDecimal".to_string()); // V1 compatibility
+    // The numpad with Num Lock off (0xEE00 | scancode). Mechvibes 2 packs
+    // give these the same sound as the key each one stands for.
+    for (code, key) in NUMPAD_NAVIGATION_CODES {
+        mapping.insert(*code, key.to_string());
+    }
 
     // Additional platform-specific keycodes that might appear
     mapping.insert(94, "IntlBackslash".to_string()); // Less/Greater key on some keyboards
@@ -1154,4 +1169,556 @@ fn create_iohook_to_web_key_mapping() -> HashMap<u32, String> {
     mapping.insert(65406, "Find".to_string()); // VC_SUN_FIND = 0xFF7E
 
     mapping
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        back_up_existing_file,
+        concatenate_audio_files_with_timing,
+        convert_audio_format,
+        create_iohook_to_mouse_button_mapping,
+        create_iohook_to_web_key_mapping,
+    };
+
+    /// A real V1 mouse pack (Model O by Yes) keys its four sounds as "1",
+    /// "2", "01" and "02": the unpadded codes are presses, the zero-padded
+    /// ones the matching releases. `"01".parse::<u32>()` is 1, so a naive
+    /// parse collapses the release onto the press and one of the two sounds
+    /// is silently lost.
+    #[test]
+    fn a_zero_padded_v1_code_is_a_release_not_a_duplicate_press() {
+        assert_eq!(super::iohook_code_and_press("1"), Some((1, true)));
+        assert_eq!(super::iohook_code_and_press("2"), Some((2, true)));
+        assert_eq!(super::iohook_code_and_press("01"), Some((1, false)));
+        assert_eq!(super::iohook_code_and_press("02"), Some((2, false)));
+
+        // Ordinary keyboard codes are unaffected: "10" is key 10 pressed, not
+        // a padded "0".
+        assert_eq!(super::iohook_code_and_press("10"), Some((10, true)));
+        assert_eq!(super::iohook_code_and_press("not a number"), None);
+    }
+
+    /// End to end on the layout every real V1 mouse pack uses. All seven mouse
+    /// packs shipped by MechVibes++ key their sounds this way, as does the
+    /// community pack (Model O by Yes) this was reproduced against: "1"/"2"/"3"
+    /// press, "01"/"02"/"03" release.
+    #[test]
+    fn a_real_v1_mouse_pack_converts_to_buttons_keeping_press_and_release() {
+        let dir = temp_dir("v1-mouse-pack");
+        let config_path = dir.join("config.json");
+
+        for name in ["1.wav", "2.wav", "R2.wav", "R3.wav"] {
+            write_tone_wav(&dir.join(name), 44100, 2, 100);
+        }
+
+        std::fs
+            ::write(
+                &config_path,
+                r#"{
+  "id": "custom-sound-pack-77777732",
+  "name": "Model O by Yes",
+  "key_define_type": "multi",
+  "includes_numpad": false,
+  "sound": "sound.wav",
+  "defines": { "1": "1.wav", "2": "2.wav", "01": "R2.wav", "02": "R3.wav" }
+}"#
+            )
+            .expect("write v1 config");
+
+        super::convert_v1_to_v2(
+            config_path.to_str().unwrap(),
+            config_path.to_str().unwrap(),
+            Some(dir.to_str().unwrap()),
+            true
+        ).expect("conversion must succeed");
+
+        let converted: serde_json::Value = serde_json
+            ::from_str(&std::fs::read_to_string(&config_path).expect("read converted"))
+            .expect("converted config must be valid JSON");
+        let definitions = converted["definitions"].as_object().expect("definitions");
+
+        // Buttons the runtime actually emits, not keyboard keys.
+        let names: Vec<&String> = definitions.keys().collect();
+        assert!(definitions.contains_key("MouseLeft"), "got {:?}", names);
+        assert!(definitions.contains_key("MouseRight"), "got {:?}", names);
+        assert!(!definitions.contains_key("Escape"), "keyboard names must be gone");
+        assert!(!definitions.contains_key("Digit1"), "keyboard names must be gone");
+
+        // Press and release both survive: "1" and "01" are the same button, so
+        // inserting rather than appending would silently drop one of them.
+        for button in ["MouseLeft", "MouseRight"] {
+            let timing = definitions[button]["timing"].as_array().expect("timing array");
+            assert_eq!(timing.len(), 2, "{} must carry press and release: {:?}", button, timing);
+        }
+    }
+
+    /// A V1 keyboard pack has one clip per key, recorded as a single press.
+    /// It converts to exactly that one segment, which the engine plays on
+    /// keydown only, as Mechvibes 2 did. Cutting it into a press half and a
+    /// release half would sound wrong, since nobody recorded a release. Only
+    /// the bundled packs carry two segments, written into their files.
+    #[test]
+    fn a_v1_keyboard_pack_keeps_one_segment_per_key() {
+        let dir = temp_dir("v1-keyboard-pack");
+        let config_path = dir.join("config.json");
+        write_tone_wav(&dir.join("sound.wav"), 44100, 2, 1000);
+
+        std::fs
+            ::write(
+                &config_path,
+                r#"{
+  "id": "sound-pack-1",
+  "name": "Old pack",
+  "key_define_type": "single",
+  "includes_numpad": false,
+  "sound": "sound.wav",
+  "defines": { "30": [100, 80], "48": [300, 60] }
+}"#
+            )
+            .expect("write v1 config");
+
+        super::convert_v1_to_v2(
+            config_path.to_str().unwrap(),
+            config_path.to_str().unwrap(),
+            Some(dir.to_str().unwrap()),
+            false
+        ).expect("conversion must succeed");
+
+        let converted: serde_json::Value = serde_json
+            ::from_str(&std::fs::read_to_string(&config_path).expect("read converted"))
+            .expect("converted config must be valid JSON");
+        let definitions = converted["definitions"].as_object().expect("definitions");
+
+        assert_eq!(definitions["KeyA"]["timing"], serde_json::json!([[100.0, 180.0]]));
+        assert_eq!(definitions["KeyB"]["timing"], serde_json::json!([[300.0, 360.0]]));
+    }
+
+    /// V1 configs never carried an author, and the format does not require one,
+    /// so a converted pack leaves the field out and still validates as Valid.
+    /// The missing author is what used to make every converted pack fail.
+    #[test]
+    fn a_converted_pack_without_an_author_still_validates_as_valid() {
+        let dir = temp_dir("v1-no-author");
+        let config_path = dir.join("config.json");
+        write_tone_wav(&dir.join("sound.wav"), 44100, 2, 1000);
+
+        std::fs
+            ::write(
+                &config_path,
+                r#"{
+  "id": "thocky",
+  "name": "Lewis Toh Thocky (by z6)",
+  "key_define_type": "single",
+  "includes_numpad": false,
+  "sound": "sound.wav",
+  "defines": { "30": [100, 80] }
+}"#
+            )
+            .expect("write v1 config");
+
+        super::convert_v1_to_v2(
+            config_path.to_str().unwrap(),
+            config_path.to_str().unwrap(),
+            Some(dir.to_str().unwrap()),
+            false
+        ).expect("conversion must succeed");
+
+        let converted: serde_json::Value = serde_json
+            ::from_str(&std::fs::read_to_string(&config_path).expect("read converted"))
+            .expect("converted config must be valid JSON");
+
+        assert_eq!(
+            converted.get("author"),
+            None,
+            "a converted pack must not invent an author"
+        );
+
+        let validation = crate::utils::soundpack_validator::validate_soundpack_config(
+            config_path.to_str().unwrap()
+        );
+        assert_eq!(
+            validation.status,
+            crate::utils::soundpack_validator::SoundpackValidationStatus::Valid,
+            "a converted pack without an author must validate as Valid: {}",
+            validation.message
+        );
+    }
+
+    /// Every key Mechvibes 2 knew, by the code it recorded in V1 packs (its
+    /// `src/libs/keycodes.js`), and the key this app plays it on.
+    const MECHVIBES2_KEYS: &[(u32, &str)] = &[
+        (1, "Escape"), (59, "F1"), (60, "F2"), (61, "F3"), (62, "F4"), (63, "F5"),
+        (64, "F6"), (65, "F7"), (66, "F8"), (67, "F9"), (68, "F10"), (87, "F11"),
+        (88, "F12"), (91, "F13"), (92, "F14"), (93, "F15"), (41, "Backquote"),
+        (2, "Digit1"), (3, "Digit2"), (4, "Digit3"), (5, "Digit4"), (6, "Digit5"),
+        (7, "Digit6"), (8, "Digit7"), (9, "Digit8"), (10, "Digit9"), (11, "Digit0"),
+        (12, "Minus"), (13, "Equal"), (14, "Backspace"), (15, "Tab"), (58, "CapsLock"),
+        (30, "KeyA"), (48, "KeyB"), (46, "KeyC"), (32, "KeyD"), (18, "KeyE"),
+        (33, "KeyF"), (34, "KeyG"), (35, "KeyH"), (23, "KeyI"), (36, "KeyJ"),
+        (37, "KeyK"), (38, "KeyL"), (50, "KeyM"), (49, "KeyN"), (24, "KeyO"),
+        (25, "KeyP"), (16, "KeyQ"), (19, "KeyR"), (31, "KeyS"), (20, "KeyT"),
+        (22, "KeyU"), (47, "KeyV"), (17, "KeyW"), (45, "KeyX"), (21, "KeyY"),
+        (44, "KeyZ"), (26, "BracketLeft"), (27, "BracketRight"), (43, "Backslash"),
+        (39, "Semicolon"), (40, "Quote"), (28, "Enter"), (51, "Comma"), (52, "Period"),
+        (53, "Slash"), (57, "Space"), (3639, "PrintScreen"), (70, "ScrollLock"),
+        (3653, "Pause"), (3666, "Insert"), (3667, "Delete"), (3655, "Home"),
+        (3663, "End"), (3657, "PageUp"), (3665, "PageDown"), (57416, "ArrowUp"),
+        (57419, "ArrowLeft"), (57421, "ArrowRight"), (57424, "ArrowDown"),
+        (42, "ShiftLeft"), (54, "ShiftRight"), (29, "ControlLeft"), (3613, "ControlRight"),
+        (56, "AltLeft"), (3640, "AltRight"), (3675, "MetaLeft"), (3676, "MetaRight"),
+        (3677, "ContextMenu"), (69, "NumLock"), (3637, "NumpadDivide"),
+        (55, "NumpadMultiply"), (74, "NumpadSubtract"), (3597, "NumpadEqual"),
+        (78, "NumpadAdd"), (3612, "NumpadEnter"), (83, "NumpadDecimal"),
+        (79, "Numpad1"), (80, "Numpad2"), (81, "Numpad3"), (75, "Numpad4"),
+        (76, "Numpad5"), (77, "Numpad6"), (71, "Numpad7"), (72, "Numpad8"),
+        (73, "Numpad9"), (82, "Numpad0"),
+    ];
+
+    /// Issue #173: the Windows key played in Mechvibes 2 and not here, because
+    /// its code was read as Numpad3. Home, Insert, right Ctrl and others were
+    /// read as numpad keys the same way.
+    #[test]
+    fn every_mechvibes2_key_code_plays_on_the_key_it_was_recorded_for() {
+        let table = create_iohook_to_web_key_mapping();
+        for (code, key) in MECHVIBES2_KEYS {
+            assert_eq!(table.get(code).map(String::as_str), Some(*key), "code {}", code);
+        }
+    }
+
+    /// Mechvibes 2 packs also define the numpad with Num Lock off, with the
+    /// same sound as the key each one stands for. Read as other keys, 61001
+    /// (Page Up) wrote over Home.
+    #[test]
+    fn a_num_lock_off_code_plays_as_its_key_and_never_replaces_it() {
+        let dir = temp_dir("v1-numpad-navigation");
+        let config = dir.join("config.json");
+        write_tone_wav(&dir.join("sound.wav"), 44100, 2, 1000);
+        std::fs
+            ::write(
+                &config,
+                r#"{"id": "sound-pack-1", "name": "Old pack", "key_define_type": "single",
+                    "sound": "sound.wav",
+                    "defines": { "3655": [100, 50], "60999": [900, 50], "61001": [300, 50] } }"#
+            )
+            .expect("write v1 config");
+
+        super::convert_v1_to_v2(config.to_str().unwrap(), config.to_str().unwrap(), None, false)
+            .expect("conversion must succeed");
+
+        let converted: serde_json::Value = serde_json
+            ::from_str(&std::fs::read_to_string(&config).expect("read"))
+            .expect("json");
+        let definitions = &converted["definitions"];
+        assert_eq!(definitions["Home"]["timing"], serde_json::json!([[100.0, 150.0]]));
+        assert_eq!(definitions["PageUp"]["timing"], serde_json::json!([[300.0, 350.0]]));
+    }
+
+    fn write_v1_pack(dir: &std::path::Path, id: &str) -> std::path::PathBuf {
+        write_tone_wav(&dir.join("sound.wav"), 44100, 2, 1000);
+        let original = format!(
+            r#"{{"id": "{}", "name": "Old pack", "key_define_type": "single",
+                "sound": "sound.wav", "defines": {{ "3675": [100, 50], "81": [300, 50] }} }}"#,
+            id
+        );
+        let config = dir.join("config.json");
+        std::fs::write(super::v1_backup_path(&config), original).expect("write v1 backup");
+        config
+    }
+
+    /// What an older conversion wrote for `write_v1_pack`: the Windows key on
+    /// Numpad3, written over the real Numpad3, and no `v1_conversion`.
+    fn write_old_conversion(config: &std::path::Path, id: &str) {
+        let old = format!(
+            r#"{{"id": "{}", "name": "Old pack", "config_version": "2",
+                "definition_method": "single", "audio_file": "sound.wav",
+                "definitions": {{ "Numpad3": {{ "timing": [[100.0, 150.0]] }} }} }}"#,
+            id
+        );
+        std::fs::write(config, old).expect("write old conversion");
+    }
+
+    #[test]
+    fn a_pack_an_older_conversion_wrote_is_converted_again_once() {
+        let dir = temp_dir("reconvert-old");
+        let config = write_v1_pack(&dir, "sound-pack-1");
+        write_old_conversion(&config, "sound-pack-1");
+
+        assert_eq!(super::reconvert_outdated_v1_pack(&config), Ok(true));
+        let fixed: serde_json::Value = serde_json
+            ::from_str(&std::fs::read_to_string(&config).expect("read"))
+            .expect("json");
+        let definitions = &fixed["definitions"];
+        assert_eq!(definitions["MetaLeft"]["timing"], serde_json::json!([[100.0, 150.0]]));
+        assert_eq!(definitions["Numpad3"]["timing"], serde_json::json!([[300.0, 350.0]]));
+        assert_eq!(fixed["v1_conversion"], super::V1_CONVERSION);
+
+        // Up to date now, so the next start leaves it alone.
+        assert_eq!(super::reconvert_outdated_v1_pack(&config), Ok(false));
+    }
+
+    /// A V1 config left next to a pack an install has since replaced belongs
+    /// to the old pack. Converting it would put the old pack back.
+    #[test]
+    fn a_pack_replaced_in_the_same_folder_is_left_alone() {
+        let dir = temp_dir("reconvert-replaced");
+        let config = write_v1_pack(&dir, "sound-pack-1");
+        write_old_conversion(&config, "mv-0123456789abcdef0123456789abcdef");
+        let before = std::fs::read_to_string(&config).expect("read");
+
+        assert_eq!(super::reconvert_outdated_v1_pack(&config), Ok(false));
+        assert_eq!(std::fs::read_to_string(&config).expect("read"), before);
+    }
+
+    #[test]
+    fn a_pack_with_no_v1_config_next_to_it_is_left_alone() {
+        let dir = temp_dir("reconvert-none");
+        let config = dir.join("config.json");
+        write_old_conversion(&config, "sound-pack-1");
+        assert_eq!(super::reconvert_outdated_v1_pack(&config), Ok(false));
+    }
+
+    #[test]
+    fn a_v1_mouse_pack_converts_onto_buttons_not_keyboard_keys() {
+        // V1 mouse packs were authored in the keyboard editor, so their
+        // buttons are iohook codes 1/2/3. Read through the keyboard table
+        // those become Escape/Digit1/Digit2, which no mouse event produces:
+        // the pack then loads cleanly and stays silent (issue #38).
+        let mouse = create_iohook_to_mouse_button_mapping();
+        assert_eq!(mouse.get(&1).map(String::as_str), Some("MouseLeft"));
+        assert_eq!(mouse.get(&2).map(String::as_str), Some("MouseRight"));
+        assert_eq!(mouse.get(&3).map(String::as_str), Some("MouseMiddle"));
+
+        // The keyboard table is what produced the wrong names, and it still
+        // has to keep producing them for actual keyboard packs.
+        let keyboard = create_iohook_to_web_key_mapping();
+        assert_eq!(keyboard.get(&1).map(String::as_str), Some("Escape"));
+        assert_eq!(keyboard.get(&2).map(String::as_str), Some("Digit1"));
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env
+            ::temp_dir()
+            .join(format!("mechvibes-converter-{}-{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// Write a synthetic sine-tone WAV so the mixed-rate tests need no binary
+    /// fixtures checked into the repo.
+    fn write_tone_wav(
+        path: &std::path::Path,
+        sample_rate: u32,
+        channels: u16,
+        duration_ms: u32
+    ) {
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).expect("create wav");
+        let frame_count = ((sample_rate as u64) * (duration_ms as u64)) / 1000;
+        for frame in 0..frame_count {
+            let t = (frame as f32) / (sample_rate as f32);
+            let value = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.5;
+            let sample = (value * (i16::MAX as f32)) as i16;
+            for _ in 0..channels {
+                writer.write_sample(sample).expect("write sample");
+            }
+        }
+        writer.finalize().expect("finalize wav");
+    }
+
+    /// Frames actually present in the written WAV, read back rather than
+    /// inferred - this is what playback will see.
+    fn wav_frames(path: &std::path::Path) -> (u32, u16, usize) {
+        let reader = hound::WavReader::open(path).expect("open wav");
+        let spec = reader.spec();
+        let frames = (reader.len() as usize) / (spec.channels.max(1) as usize);
+        (spec.sample_rate, spec.channels, frames)
+    }
+
+    /// The pitch bug in its smallest form: a clip whose native rate differs
+    /// from the destination must come back with the frame count the
+    /// destination rate implies. Returning the raw samples instead - the old
+    /// behaviour - leaves half as many frames, which the concatenated file
+    /// then plays at double speed, one octave up.
+    #[test]
+    fn a_lower_rate_clip_is_resampled_up_to_the_reference_rate() {
+        let frames_at_22050 = 2205; // 100ms
+        let samples = vec![0.0f32; frames_at_22050];
+
+        let converted = convert_audio_format(&samples, 1, 22_050, 1, 44_100);
+
+        let expected = 4410; // the same 100ms at 44100Hz
+        let diff = (converted.len() as i64 - expected).unsigned_abs() as usize;
+        assert!(
+            diff <= 2,
+            "expected ~{} frames at the reference rate, got {} (samples passed through unresampled?)",
+            expected,
+            converted.len()
+        );
+    }
+
+    /// Channel conversion and rate conversion have to happen in the same pass;
+    /// a mono clip landing in a stereo pack must end up with both the right
+    /// interleaving and the right frame count.
+    #[test]
+    fn a_mono_lower_rate_clip_becomes_stereo_at_the_reference_rate() {
+        let frames_at_22050 = 2205; // 100ms mono
+        let samples = vec![0.25f32; frames_at_22050];
+
+        let converted = convert_audio_format(&samples, 1, 22_050, 2, 44_100);
+
+        let frames = converted.len() / 2;
+        let expected_frames = 4410;
+        let diff = (frames as i64 - expected_frames).unsigned_abs() as usize;
+        assert!(
+            diff <= 2,
+            "expected ~{} stereo frames, got {} (len {})",
+            expected_frames,
+            frames,
+            converted.len()
+        );
+        assert_eq!(converted.len() % 2, 0, "a stereo buffer must hold whole frames");
+    }
+
+    /// End to end through the concatenation path: the second file is sourced
+    /// at half the reference rate, exactly the mixed-rate pack that produced
+    /// the high-pitched nav keys. Its slice must occupy its real duration in
+    /// the concatenated file, and the reported timing must match.
+    #[test]
+    fn a_mixed_rate_pack_concatenates_without_shrinking_the_odd_clip() {
+        let dir = temp_dir("mixed-rate");
+        write_tone_wav(&dir.join("letters.wav"), 44_100, 1, 100);
+        write_tone_wav(&dir.join("delete.wav"), 22_050, 1, 100);
+
+        let timing = concatenate_audio_files_with_timing(
+            &["letters.wav".to_string(), "delete.wav".to_string()],
+            dir.to_str().expect("utf8 dir"),
+            "concatenated_audio.wav"
+        ).expect("concatenation must succeed");
+
+        let (offset, duration) = *timing.get("delete.wav").expect("delete.wav timing");
+        assert!(
+            (offset - 100.0).abs() < 1.0,
+            "delete.wav should start after letters.wav's 100ms, got {:.2}ms",
+            offset
+        );
+        assert!(
+            (duration - 100.0).abs() < 1.0,
+            "delete.wav is 100ms of audio; a reported {:.2}ms means it was written \
+             unresampled and will play back pitched",
+            duration
+        );
+
+        let (rate, channels, frames) = wav_frames(&dir.join("concatenated_audio.wav"));
+        assert_eq!(rate, 44_100, "the reference rate sets the output rate");
+        assert_eq!(channels, 1);
+        let expected_frames = 4410 * 2; // 200ms total at the reference rate
+        let diff = (frames as i64 - expected_frames).unsigned_abs() as usize;
+        assert!(
+            diff <= 4,
+            "expected ~{} frames for 200ms at 44100Hz, got {}",
+            expected_frames,
+            frames
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The same path with a mono clip joining a stereo reference: frame count
+    /// must stay honest once both the layout and the rate are converted.
+    #[test]
+    fn a_mono_clip_joining_a_stereo_pack_keeps_its_duration() {
+        let dir = temp_dir("mono-into-stereo");
+        write_tone_wav(&dir.join("letters.wav"), 44_100, 2, 100);
+        write_tone_wav(&dir.join("delete.wav"), 22_050, 1, 100);
+
+        let timing = concatenate_audio_files_with_timing(
+            &["letters.wav".to_string(), "delete.wav".to_string()],
+            dir.to_str().expect("utf8 dir"),
+            "concatenated_audio.wav"
+        ).expect("concatenation must succeed");
+
+        let (offset, duration) = *timing.get("delete.wav").expect("delete.wav timing");
+        assert!((offset - 100.0).abs() < 1.0, "unexpected offset {:.2}ms", offset);
+        assert!(
+            (duration - 100.0).abs() < 1.0,
+            "a mono 22050Hz clip in a stereo 44100Hz pack should still report 100ms, got {:.2}ms",
+            duration
+        );
+
+        let (rate, channels, frames) = wav_frames(&dir.join("concatenated_audio.wav"));
+        assert_eq!(rate, 44_100);
+        assert_eq!(channels, 2, "the reference layout sets the output layout");
+        let expected_frames = 4410 * 2;
+        let diff = (frames as i64 - expected_frames).unsigned_abs() as usize;
+        assert!(diff <= 4, "expected ~{} stereo frames, got {}", expected_frames, frames);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The destructive case: a pack that already ships its own
+    /// `concatenated_audio.wav`. Conversion overwrites that name, so the
+    /// author's audio has to survive somewhere before the write happens.
+    #[test]
+    fn an_existing_audio_file_is_preserved_before_being_overwritten() {
+        let dir = temp_dir("backup");
+        let audio = dir.join("concatenated_audio.wav");
+        std::fs::write(&audio, b"the pack author's own audio").expect("write");
+
+        let backup = back_up_existing_file(&audio)
+            .expect("backing up an existing file must succeed")
+            .expect("an existing file must produce a backup");
+
+        assert_eq!(
+            std::fs::read(&backup).expect("backup readable"),
+            b"the pack author's own audio",
+            "the original bytes must survive verbatim"
+        );
+        assert!(audio.exists(), "the original stays in place as conversion input");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Re-running a conversion must not let the second run's backup overwrite
+    /// the first - that first `.bak` is the pristine original, and the later
+    /// one is merely previously generated output.
+    #[test]
+    fn a_second_backup_does_not_clobber_the_first() {
+        let dir = temp_dir("backup-twice");
+        let audio = dir.join("concatenated_audio.wav");
+
+        std::fs::write(&audio, b"pristine original").expect("write");
+        let first = back_up_existing_file(&audio).expect("first backup").expect("first backup");
+
+        std::fs::write(&audio, b"generated output").expect("write");
+        let second = back_up_existing_file(&audio).expect("second backup").expect("second backup");
+
+        assert_ne!(first, second, "the second backup must take a distinct path");
+        assert_eq!(
+            std::fs::read(&first).expect("first backup readable"),
+            b"pristine original",
+            "the pristine original must not be overwritten by a later run"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The common case - a pack with no such file yet - must not be reported
+    /// as a backup, or callers would log a rescue that never happened.
+    #[test]
+    fn a_missing_file_needs_no_backup() {
+        let dir = temp_dir("backup-absent");
+
+        let result = back_up_existing_file(&dir.join("concatenated_audio.wav")).expect(
+            "an absent file is not an error"
+        );
+        assert!(result.is_none(), "nothing to back up means no backup path");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

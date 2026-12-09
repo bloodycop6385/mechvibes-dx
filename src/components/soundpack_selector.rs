@@ -1,8 +1,11 @@
+use crate::components::ui::PackCover;
 use crate::libs::audio::AudioContext;
+use crate::state::config::AppConfig;
 use crate::utils::config::use_config;
 use dioxus::prelude::*;
 use futures_timer::Delay;
-use lucide_dioxus::{ Check, ChevronDown, Keyboard, Mouse, Music, Search };
+use lucide_dioxus::{ Check, ChevronDown, Keyboard, Mouse, Search, Shuffle };
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,20 +25,84 @@ pub struct SoundpackSelectorProps {
 #[component]
 pub fn SoundpackSelector(props: SoundpackSelectorProps) -> Element {
     rsx! {
-      div { class: "space-y-2",
-        div { class: "flex items-center gap-2 text-sm font-bold text-base-content/80",
-          span { class: "text-primary", {props.icon} }
-          "{props.label}"
+        SoundpackDropdown {
+            soundpack_type: props.soundpack_type,
+            icon: props.icon,
+            label: props.label,
         }
-        SoundpackDropdown { soundpack_type: props.soundpack_type }
-      }
     }
 }
 
+/// Persists the chosen soundpack to config, then loads it into the audio
+/// engine asynchronously. Shared by the dropdown list, the randomize button and
+/// the rows on the Sound packs page.
+pub(crate) fn activate_soundpack(
+    soundpack_type: SelectorType,
+    pack_id: String,
+    audio_ctx: Arc<AudioContext>,
+    update_config: Rc<dyn Fn(Box<dyn FnOnce(&mut AppConfig)>)>,
+    strings: &'static crate::i18n::Strings,
+    mut error: Signal<String>,
+    mut is_loading: Signal<bool>
+) {
+    error.set(String::new());
+    let pack_id_config = pack_id.clone();
+    update_config(
+        Box::new(move |config| {
+            // Selecting a pack is what clears its New badge. Doing it here,
+            // the one path both the dropdown and the randomize button go
+            // through, is what makes the badge disappear everywhere at once.
+            crate::state::soundpack_library::mark_seen(
+                &mut config.soundpacks_seen,
+                &pack_id_config
+            );
+
+            match soundpack_type {
+                SelectorType::Keyboard => {
+                    config.keyboard_soundpack = pack_id_config;
+                }
+                SelectorType::Mouse => {
+                    config.mouse_soundpack = pack_id_config;
+                }
+            }
+        })
+    );
+    spawn(async move {
+        is_loading.set(true);
+        Delay::new(Duration::from_millis(1)).await;
+        let result = match soundpack_type {
+            SelectorType::Keyboard => {
+                crate::libs::audio::load_keyboard_soundpack(&audio_ctx, &pack_id)
+            }
+            SelectorType::Mouse => { crate::libs::audio::load_mouse_soundpack(&audio_ctx, &pack_id) }
+        };
+        if let Err(e) = result {
+            let category = match soundpack_type {
+                SelectorType::Keyboard => strings.soundpacks.keyboard_noun,
+                SelectorType::Mouse => strings.soundpacks.mouse_noun,
+            };
+            error.set(crate::i18n::fill(strings.soundpacks.load_failed, &[&category, &e]));
+        }
+        is_loading.set(false);
+    });
+}
+
 #[component]
-fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
+fn SoundpackDropdown(soundpack_type: SelectorType, icon: Element, label: String) -> Element {
     // Use audio context from the layout provider
     let audio_ctx: Arc<AudioContext> = use_context();
+
+    // The catalog, read at render time. `use_memo` would freeze the language.
+    let strings = crate::i18n::use_strings();
+    // The categories are prose here, not identifiers: the noun takes the form it
+    // has inside a sentence (lower-case in Spanish, un-inflected in Chinese).
+    let category = match soundpack_type {
+        SelectorType::Keyboard => strings.soundpacks.keyboard_noun,
+        SelectorType::Mouse => strings.soundpacks.mouse_noun,
+    };
+    let select_placeholder = crate::i18n::fill(strings.soundpacks.select_placeholder, &[&category]);
+    let search_placeholder = crate::i18n::fill(strings.soundpacks.search_hint, &[&category]);
+    let not_found_text = crate::i18n::fill(strings.soundpacks.not_found, &[&category]);
 
     // Use the new event-driven app state
     use crate::state::app::use_app_state;
@@ -58,10 +125,18 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
             SelectorType::Keyboard => config.keyboard_soundpack.clone(),
             SelectorType::Mouse => config.mouse_soundpack.clone(),
         }
-    }); // Filter soundpacks based on search query and type, then sort by last_modified
+    });
+
+    // Reading this from the shared config signal is what makes the badge
+    // vanish from every list at once: selecting a pack anywhere writes
+    // `soundpacks_seen`, and each list re-renders off the same value.
+    let seen_soundpacks = use_memo(move || config().soundpacks_seen.clone()); // Filter soundpacks based on search query and type, then sort by last_modified
     let filtered_soundpacks = use_memo(move || {
         let query = search_query().to_lowercase();
         let all_packs = soundpacks(); // Filter by type first
+        // Only the starred packs: the full list, with the stars, is on the
+        // Sound packs page.
+        let pinned = config().pinned_soundpacks;
         let type_filtered_packs: Vec<_> = all_packs
             .into_iter()
             .filter(|pack| {
@@ -71,6 +146,13 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                     SelectorType::Mouse =>
                         pack.soundpack_type == crate::state::soundpack::SoundpackType::Mouse,
                 }
+            })
+            .filter(|pack| {
+                crate::state::soundpack_library::is_starred(
+                    &pinned,
+                    crate::state::soundpack_library::builtin_pack_ids(),
+                    &pack.folder_path
+                )
             })
             .collect();
 
@@ -86,8 +168,17 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                         pack.tags.iter().any(|tag| tag.to_lowercase().contains(&query))
                 })
                 .collect()
-        }; // Sort by last_modified in descending order (most recent first)
-        filtered_packs.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+        };
+
+        // Most recently added first. `soundpack_added_at` rather than
+        // `last_modified`, which is the folder's mtime and moves whenever a
+        // file inside the pack is edited. Packs with no timestamp sort last.
+        let added_at = config().soundpack_added_at;
+        filtered_packs.sort_by(|a, b| {
+            let a_added = added_at.get(&a.folder_path).copied().unwrap_or(0);
+            let b_added = added_at.get(&b.folder_path).copied().unwrap_or(0);
+            b_added.cmp(&a_added).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
 
         filtered_packs
     });
@@ -96,25 +187,7 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
             soundpacks()
                 .into_iter()
                 .find(|pack| pack.folder_path == current()) // Use folder_path for comparison
-    ); // Get appropriate placeholder and search text based on type
-    let (placeholder_text, search_placeholder, not_found_text, no_soundpack_text) = match
-        soundpack_type
-    {
-        SelectorType::Keyboard =>
-            (
-                "Select a keyboard sound pack...",
-                "Search keyboard sound packs...",
-                "No keyboard sound packs found",
-                "No sound packs available",
-            ),
-        SelectorType::Mouse =>
-            (
-                "Select a mouse sound pack...",
-                "Search mouse sound packs...",
-                "No mouse sound packs found",
-                "No sound packs available",
-            ),
-    };
+    );
 
     // Check if there are any soundpacks available for this type
     let has_soundpacks = use_memo(move || {
@@ -130,8 +203,66 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
             })
     });
 
+    // The starred packs of this type other than the active one, the pool the
+    // randomize button picks from. Same packs as the list, whatever the search.
+    let random_candidates = use_memo(move || {
+        let pinned = config().pinned_soundpacks;
+        soundpacks()
+            .into_iter()
+            .filter(|pack| {
+                match soundpack_type {
+                    SelectorType::Keyboard =>
+                        pack.soundpack_type == crate::state::soundpack::SoundpackType::Keyboard,
+                    SelectorType::Mouse =>
+                        pack.soundpack_type == crate::state::soundpack::SoundpackType::Mouse,
+                }
+            })
+            .map(|pack| pack.folder_path)
+            .filter(|path| *path != current())
+            .filter(|path| {
+                crate::state::soundpack_library::is_starred(
+                    &pinned,
+                    crate::state::soundpack_library::builtin_pack_ids(),
+                    path
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+
     rsx! {
       div { class: "space-y-2",
+        div { class: "flex items-center justify-between text-sm font-bold text-base-content/80",
+          div { class: "flex items-center gap-2",
+            span { class: "text-primary", {icon} }
+            "{label}"
+          }
+          button {
+            class: "btn btn-ghost btn-xs btn-circle",
+            title: "{strings.soundpacks.random_pack_title}",
+            disabled: is_loading() || random_candidates.read().is_empty(),
+            onclick: {
+                let audio_ctx = audio_ctx.clone();
+                let update_config = update_config.clone();
+                move |_| {
+                    let candidates = random_candidates();
+                    if candidates.is_empty() {
+                        return;
+                    }
+                    let pack_id = candidates[rand::random_range(0..candidates.len())].clone();
+                    activate_soundpack(
+                        soundpack_type,
+                        pack_id,
+                        audio_ctx.clone(),
+                        update_config.clone(),
+                        strings,
+                        error,
+                        is_loading,
+                    );
+                }
+            },
+            Shuffle { class: "w-3.5 h-3.5" }
+          }
+        }
         div { class: "relative w-full",
           // Dropdown toggle button
           button {
@@ -149,9 +280,9 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
             },
             div { class: "flex items-center gap-3 flex-1 ",
               if !has_soundpacks() {
-                div { class: "text-base-content/50 text-sm", "{no_soundpack_text}" }
+                div { class: "text-base-content/50 text-sm", "{strings.soundpacks.no_soundpacks_available}" }
               } else if let Some(pack) = current_soundpack() {
-                div { class: "flex-shrink-0 overflow-hidden  w-11 h-11 bg-base-200 rounded-box flex items-center justify-center",
+                div { class: "flex-shrink-0 overflow-hidden  w-11 h-11 bg-base-200 rounded-lg flex items-center justify-center",
                   if is_loading() {
                     span { class: "loading loading-spinner loading-sm" }
                   } else {
@@ -162,10 +293,10 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                           src: "{icon}",
                         }
                       } else {
-                        Music { class: "w-5 h-5 text-base-content/50" }
+                        PackCover { name: pack.name.clone(), size: 44 }
                       }
                     } else {
-                      Music { class: "w-5 h-5 text-base-content/50" }
+                      PackCover { name: pack.name.clone(), size: 44 }
                     }
                   }
                 }
@@ -175,14 +306,14 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                   }
                   div { class: "text-xs font-normal truncate text-base-content/50",
                     if let Some(author) = &pack.author {
-                      "by {author}"
+                      {crate::i18n::fill(strings.soundpacks.by_author, &[author])}
                     } else {
-                      "by N/A"
+                      "{strings.soundpacks.by_unknown}"
                     }
                   }
                 }
               } else {
-                div { class: "text-base-content/50 text-sm", "{placeholder_text}" }
+                div { class: "text-base-content/50 text-sm", "{select_placeholder}" }
               }
             }
             ChevronDown {
@@ -197,11 +328,12 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
             div {
               class: "bg-base-200 border border-base-300 rounded-box shadow-lg z-50 ",
               style: format!(
-                  "position: absolute; position-anchor: --soundpack-anchor-{:?}; position-area: block-end; width: anchor-size(width); margin-top: 4px;",
+                  "position: absolute; position-anchor: --soundpack-anchor-{:?}; position-area: block-end; width: anchor-size(width); margin-top: 4px; background-color: var(--color-base-200) !important;",
                   soundpack_type,
               ),
               // Search input
               div { class: "p-3 border-b border-base-200",
+                style: "background-color: var(--color-base-200) !important;",
                 div { class: "relative",
                   Search { class: "absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-primary/50" }
                   input {
@@ -216,7 +348,8 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
 
               // Soundpack list
               div { class: "overflow-y-auto max-h-50",
-                if filtered_soundpacks.read().is_empty() {
+                style: "background-color: var(--color-base-200) !important;",
+                if filtered_soundpacks.read().is_empty() && !search_query().is_empty() {
                   div { class: "p-4 text-center text-base-content/50",
                     "{not_found_text}"
                   }
@@ -232,75 +365,26 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                       // Use folder_path for comparison
                       onclick: {
                           let pack_id = pack.folder_path.clone();
-                          let mut error = error.clone();
-                          let soundpacks = soundpacks.clone();
                           let mut is_open = is_open.clone();
                           let mut search_query = search_query.clone();
-                          let is_loading = is_loading.clone();
                           let audio_ctx = audio_ctx.clone();
                           let update_config = update_config.clone();
-                          let soundpack_type_click = soundpack_type.clone();
                           move |_| {
                               is_open.set(false);
                               search_query.set(String::new());
-                              error.set(String::new());
-                              if let Some(_) = soundpacks().iter().find(|p| p.folder_path == pack_id) {
-                                  let pack_id_clone = pack_id.clone();
-                                  let soundpack_type_clone = soundpack_type_click.clone();
-                                  update_config(
-                                      Box::new(move |config| {
-                                          match soundpack_type_clone {
-                                              SelectorType::Keyboard => {
-                                                  config.keyboard_soundpack = pack_id_clone;
-                                              }
-                                              SelectorType::Mouse => {
-                                                  config.mouse_soundpack = pack_id_clone;
-                                              }
-                                          }
-                                      }),
-                                  );
-                                  let pack_id_async = pack_id.clone();
-                                  let audio_ctx_async = audio_ctx.clone();
-                                  let mut error_async = error.clone();
-                                  let mut is_loading_async = is_loading.clone();
-                                  let soundpack_type_async = soundpack_type_click.clone();
-                                  spawn(async move {
-                                      is_loading_async.set(true);
-                                      Delay::new(Duration::from_millis(1)).await;
-                                      let result = match soundpack_type_async {
-                                          SelectorType::Keyboard => {
-                                              crate::libs::audio::load_keyboard_soundpack(
-                                                  &audio_ctx_async,
-                                                  &pack_id_async,
-                                              )
-                                          }
-                                          SelectorType::Mouse => {
-                                              crate::libs::audio::load_mouse_soundpack(
-                                                  &audio_ctx_async,
-                                                  &pack_id_async,
-                                              )
-                                          }
-                                      };
-                                      match result {
-                                          Ok(_) => {}
-                                          Err(e) => {
-                                              let type_str = match soundpack_type_async {
-                                                  SelectorType::Keyboard => "keyboard",
-                                                  SelectorType::Mouse => "mouse",
-                                              };
-                                              error_async
-                                                  .set(
-                                                      format!("Failed to load {} soundpack: {}", type_str, e),
-                                                  );
-                                          }
-                                      }
-                                      is_loading_async.set(false);
-                                  });
-                              }
+                              activate_soundpack(
+                                  soundpack_type,
+                                  pack_id.clone(),
+                                  audio_ctx.clone(),
+                                  update_config.clone(),
+                                  strings,
+                                  error,
+                                  is_loading,
+                              );
                           }
                       },
                       div { class: "flex items-center justify-between gap-3 ",
-                        div { class: "flex-shrink-0 w-8 h-8 rounded-box flex items-center justify-center bg-base-100 overflow-hidden relative",
+                        div { class: "flex-shrink-0 w-8 h-8 rounded-lg flex items-center justify-center bg-base-100 overflow-hidden relative",
                           if let Some(icon) = &pack.icon {
                             if !icon.is_empty() {
                               img {
@@ -308,10 +392,10 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                                 src: "{icon}",
                               }
                             } else {
-                              Music { class: "w-4 h-4 text-primary/50 bg-base-100" }
+                              PackCover { name: pack.name.clone(), size: 32 }
                             }
                           } else {
-                            Music { class: "w-4 h-4 text-primary/50 bg-base-100" }
+                            PackCover { name: pack.name.clone(), size: 32 }
                           }
                           if pack.folder_path == current() {
                             // Use folder_path for comparison
@@ -321,14 +405,22 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                           }
                         }
                         div { class: "flex-1 min-w-0",
-                          div { class: "text-xs font-medium line-clamp-1 text-base-content",
-                            "{pack.name}"
+                          div { class: "flex items-center gap-2",
+                            div { class: "text-xs font-medium line-clamp-1 text-base-content",
+                              "{pack.name}"
+                            }
+                            if crate::state::soundpack_library::is_new(
+                                &seen_soundpacks(),
+                                &pack.folder_path,
+                            ) {
+                              span { class: "badge badge-primary badge-xs shrink-0 ml-0.5", "{strings.soundpacks.new_badge}" }
+                            }
                           }
                           div { class: "text-xs font-normal line-clamp-1 text-base-content/50",
                             if let Some(author) = &pack.author {
-                              "by {author}"
+                              {crate::i18n::fill(strings.soundpacks.by_author, &[author])}
                             } else {
-                              "by N/A"
+                              "{strings.soundpacks.by_unknown}"
                             }
                           }
                         }
@@ -336,6 +428,9 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
                     }
                   }
                 }
+              }
+              div { class: "px-4 py-2 border-t border-base-300 text-xs text-base-content/50",
+                "{strings.soundpacks.starred_hint}"
               }
             }
           }
@@ -363,10 +458,11 @@ fn SoundpackDropdown(soundpack_type: SelectorType) -> Element {
 
 #[component]
 pub fn KeyboardSoundpackSelector() -> Element {
+    let strings = crate::i18n::use_strings();
     rsx! {
         SoundpackSelector {
             soundpack_type: SelectorType::Keyboard,
-            label: "Keyboard".to_string(),
+            label: strings.soundpacks.keyboard_label.to_string(),
             icon: rsx! {
                 Keyboard { class: "w-4 h-4" }
             },
@@ -376,10 +472,11 @@ pub fn KeyboardSoundpackSelector() -> Element {
 
 #[component]
 pub fn MouseSoundpackSelector() -> Element {
+    let strings = crate::i18n::use_strings();
     rsx! {
         SoundpackSelector {
             soundpack_type: SelectorType::Mouse,
-            label: "Mouse".to_string(),
+            label: strings.soundpacks.mouse_label.to_string(),
             icon: rsx! {
                 Mouse { class: "w-4 h-4" }
             },

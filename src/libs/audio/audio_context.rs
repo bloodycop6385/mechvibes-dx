@@ -1,133 +1,96 @@
 use crate::state::config::AppConfig;
-use crate::libs::device_manager::DeviceManager;
-use rodio::{ OutputStream, OutputStreamHandle, Sink };
-use std::collections::HashMap;
-use std::sync::{ Arc, Mutex };
-use std::time::Instant;
+use std::sync::Mutex;
+
+use super::engine::{ engine_handle, AudioCommand, AudioEngineHandle };
 
 static AUDIO_VOLUME: std::sync::OnceLock<Mutex<f32>> = std::sync::OnceLock::new();
 static MOUSE_AUDIO_VOLUME: std::sync::OnceLock<Mutex<f32>> = std::sync::OnceLock::new();
 
-#[derive(Clone)]
-pub struct AudioContext {
-    _stream: Arc<OutputStream>,
-    pub(crate) stream_handle: OutputStreamHandle,
-    pub(crate) keyboard_samples: Arc<Mutex<Option<(Vec<f32>, u16, u32)>>>,
-    pub(crate) mouse_samples: Arc<Mutex<Option<(Vec<f32>, u16, u32)>>>,
-    pub(crate) key_map: Arc<Mutex<HashMap<String, Vec<[f32; 2]>>>>,
-    pub(crate) mouse_map: Arc<Mutex<HashMap<String, Vec<[f32; 2]>>>>,
-    pub(crate) max_voices: usize,
-    pub(crate) key_pressed: Arc<Mutex<HashMap<String, bool>>>,
-    pub(crate) mouse_pressed: Arc<Mutex<HashMap<String, bool>>>,
-    pub(crate) key_sinks: Arc<Mutex<HashMap<String, Sink>>>,
-    pub(crate) mouse_sinks: Arc<Mutex<HashMap<String, Sink>>>,
-    pub(crate) device_manager: DeviceManager,
-    // Timing tracking for rapid event detection
-    pub(crate) last_keyboard_sound_time: Arc<Mutex<Option<Instant>>>,
-    pub(crate) last_mouse_sound_time: Arc<Mutex<Option<Instant>>>,
+// Cached config flags to avoid loading config on every keypress
+static ENABLE_SOUND: std::sync::OnceLock<Mutex<bool>> = std::sync::OnceLock::new();
+static ENABLE_KEYBOARD_SOUND: std::sync::OnceLock<Mutex<bool>> = std::sync::OnceLock::new();
+static ENABLE_MOUSE_SOUND: std::sync::OnceLock<Mutex<bool>> = std::sync::OnceLock::new();
+
+/// Submits a field-level mutation to the single config writer.
+///
+/// Both invariants this used to hold by hand now come from
+/// `config_writer::apply` itself: the mutation runs against the authoritative
+/// state (so it can never revert a field another subsystem just changed), and a
+/// mutation that changes nothing is not written (UI mount effects re-assert
+/// their current value on every render, and unconditional saves turned that
+/// into a continuous rewrite loop that raced the mute flag).
+fn persist(mutate: impl FnOnce(&mut AppConfig)) {
+    crate::state::config_writer::apply(mutate);
 }
 
-// Manual PartialEq implementation for component compatibility
+/// Updates the cached `enable_sound` flag without persisting or notifying the
+/// engine.
+///
+/// Used by the engine's Ctrl+Alt+M handler, which already wrote the config and
+/// moved its own state: without this the UI-side cache would keep the previous
+/// value, and the tray toggle (which derives its next value from
+/// `is_sound_enabled`) would need two clicks to take effect after a hotkey.
+pub(super) fn sync_sound_enabled_cache(enabled: bool) {
+    if let Some(global) = ENABLE_SOUND.get() {
+        if let Ok(mut guard) = global.lock() {
+            *guard = enabled;
+        }
+    }
+}
+
+/// Thin facade over the audio engine thread (see `engine.rs`). Playback,
+/// device switching and soundpack loading all live in the engine's owned
+/// state now - this struct only forwards `AudioCommand`s through the
+/// engine handle and keeps the cached volume/enabled flags that hot paths
+/// (e.g. `is_sound_enabled`) read without going through the channel.
+///
+/// Kept as a distinct type (rather than exposing `AudioEngineHandle`
+/// directly) so the ~8 `use_context::<Arc<AudioContext>>()` call sites
+/// across components don't need to change.
+#[derive(Clone)]
+pub struct AudioContext {
+    handle: AudioEngineHandle,
+}
+
+// Component props require PartialEq; the engine itself is a singleton, so
+// any two AudioContext instances are equivalent.
 impl PartialEq for AudioContext {
-    fn eq(&self, other: &Self) -> bool {
-        // For component props, we consider AudioContext instances equal if they're the same Arc
-        Arc::ptr_eq(&self._stream, &other._stream)
+    fn eq(&self, _other: &Self) -> bool {
+        true
     }
 }
 
 impl AudioContext {
+    /// Builds a facade around the already-running engine thread. Panics if
+    /// `spawn_engine()` hasn't run yet (it must run in `main()` before the
+    /// Dioxus UI is built).
     pub fn new() -> Self {
-        // Initialize device manager
-        let device_manager = DeviceManager::new();
-        let config = AppConfig::load();
-
-        // Try to use selected device or fall back to default
-        let (stream, stream_handle) = match &config.selected_audio_device {
-            Some(device_id) => {
-                match device_manager.get_output_device_by_id(device_id) {
-                    Ok(Some(device)) => {
-                        match rodio::OutputStream::try_from_device(&device) {
-                            Ok((stream, handle)) => (stream, handle),
-                            Err(e) => {
-                                eprintln!(
-                                    "❌ Failed to create stream from selected device {}: {}",
-                                    device_id,
-                                    e
-                                );
-                                eprintln!("🔄 Falling back to default device...");
-                                rodio::OutputStream
-                                    ::try_default()
-                                    .expect("Failed to create default audio output stream")
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        eprintln!("❌ Selected audio device {} not found, using default", device_id);
-                        rodio::OutputStream
-                            ::try_default()
-                            .expect("Failed to create default audio output stream")
-                    }
-                    Err(e) => {
-                        eprintln!("❌ Error accessing selected device {}: {}", device_id, e);
-                        rodio::OutputStream
-                            ::try_default()
-                            .expect("Failed to create default audio output stream")
-                    }
-                }
-            }
-            None => {
-                rodio::OutputStream
-                    ::try_default()
-                    .expect("Failed to create default audio output stream")
-            }
-        };
-
-        let context = Self {
-            _stream: Arc::new(stream),
-            stream_handle,
-            keyboard_samples: Arc::new(Mutex::new(None)),
-            mouse_samples: Arc::new(Mutex::new(None)),
-            key_map: Arc::new(Mutex::new(HashMap::new())),
-            mouse_map: Arc::new(Mutex::new(HashMap::new())),
-            max_voices: 20, // Increased max voices to reduce audio interruptions
-            key_pressed: Arc::new(Mutex::new(HashMap::new())),
-            mouse_pressed: Arc::new(Mutex::new(HashMap::new())),
-            key_sinks: Arc::new(Mutex::new(HashMap::new())),
-            mouse_sinks: Arc::new(Mutex::new(HashMap::new())),
-            device_manager,
-            last_keyboard_sound_time: Arc::new(Mutex::new(None)),
-            last_mouse_sound_time: Arc::new(Mutex::new(None)),
-        };
-        // Initialize volume from config
-        let config = AppConfig::load();
+        let config = crate::state::config_writer::current();
         AUDIO_VOLUME.get_or_init(|| Mutex::new(config.volume));
         MOUSE_AUDIO_VOLUME.get_or_init(|| Mutex::new(config.mouse_volume));
+        ENABLE_SOUND.get_or_init(|| Mutex::new(config.enable_sound));
+        ENABLE_KEYBOARD_SOUND.get_or_init(|| Mutex::new(config.enable_keyboard_sound));
+        ENABLE_MOUSE_SOUND.get_or_init(|| Mutex::new(config.enable_mouse_sound));
 
-        // Load soundpack from config
-        match super::soundpack_loader::load_soundpack(&context) {
-            Ok(_) => {}
-            Err(e) => eprintln!("❌ Failed to load initial soundpack: {}", e),
-        }
-
-        context
+        Self { handle: engine_handle() }
     }
+
+    pub(crate) fn send(&self, command: AudioCommand) {
+        self.handle.send(command);
+    }
+
     pub fn set_volume(&self, volume: f32) {
-        // Update volume for current keys only
-        let key_sinks = self.key_sinks.lock().unwrap();
-        for sink in key_sinks.values() {
-            sink.set_volume(volume);
-        }
-
-        // Update global variable
         if let Some(global) = AUDIO_VOLUME.get() {
-            let mut g = global.lock().unwrap();
-            *g = volume;
+            *global.lock().unwrap() = volume;
         }
-
-        // Save to config file
-        let mut config = AppConfig::load();
-        config.volume = volume;
-        let _ = config.save();
+        // Always tell the engine (cheap, and makes the call idempotent). The
+        // writer only touches the file when the value actually moved, which
+        // matters because mount effects re-assert the current volume on every
+        // navigation.
+        persist(|config| {
+            config.volume = volume;
+        });
+        self.send(AudioCommand::SetVolume(volume));
     }
 
     pub fn get_volume(&self) -> f32 {
@@ -138,22 +101,13 @@ impl AudioContext {
     }
 
     pub fn set_mouse_volume(&self, volume: f32) {
-        // Update volume for current mouse events only
-        let mouse_sinks = self.mouse_sinks.lock().unwrap();
-        for sink in mouse_sinks.values() {
-            sink.set_volume(volume);
-        }
-
-        // Update global variable
         if let Some(global) = MOUSE_AUDIO_VOLUME.get() {
-            let mut g = global.lock().unwrap();
-            *g = volume;
+            *global.lock().unwrap() = volume;
         }
-
-        // Save to config file
-        let mut config = AppConfig::load();
-        config.mouse_volume = volume;
-        let _ = config.save();
+        persist(|config| {
+            config.mouse_volume = volume;
+        });
+        self.send(AudioCommand::SetMouseVolume(volume));
     }
 
     pub fn get_mouse_volume(&self) -> f32 {
@@ -162,81 +116,56 @@ impl AudioContext {
             .map(|v| *v)
             .unwrap_or(1.0)
     }
-    pub fn create_with_device(device_id: Option<String>) -> Result<Self, String> {
-        // Initialize device manager
-        let device_manager = DeviceManager::new();
 
-        // Create stream with selected device
-        let (stream, stream_handle) = match &device_id {
-            Some(id) => {
-                match device_manager.get_output_device_by_id(id) {
-                    Ok(Some(device)) => {
-                        match rodio::OutputStream::try_from_device(&device) {
-                            Ok((stream, handle)) => (stream, handle),
-                            Err(e) => {
-                                eprintln!("❌ Failed to create stream from device {}: {}", id, e);
-                                return Err(format!("Failed to use device: {}", e));
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        eprintln!("❌ Device {} not found", id);
-                        return Err(format!("Device not found: {}", id));
-                    }
-                    Err(e) => {
-                        eprintln!("❌ Error accessing device {}: {}", id, e);
-                        return Err(format!("Error accessing device: {}", e));
-                    }
-                }
-            }
-            None => {
-                rodio::OutputStream
-                    ::try_default()
-                    .map_err(|e| format!("Failed to create default stream: {}", e))?
-            }
-        };
-
-        let context = Self {
-            _stream: Arc::new(stream),
-            stream_handle,
-            keyboard_samples: Arc::new(Mutex::new(None)),
-            mouse_samples: Arc::new(Mutex::new(None)),
-            key_map: Arc::new(Mutex::new(HashMap::new())),
-            mouse_map: Arc::new(Mutex::new(HashMap::new())),
-            max_voices: 20, // Increased max voices to reduce audio interruptions
-            key_pressed: Arc::new(Mutex::new(HashMap::new())),
-            mouse_pressed: Arc::new(Mutex::new(HashMap::new())),
-            key_sinks: Arc::new(Mutex::new(HashMap::new())),
-            mouse_sinks: Arc::new(Mutex::new(HashMap::new())),
-            device_manager,
-            last_keyboard_sound_time: Arc::new(Mutex::new(None)),
-            last_mouse_sound_time: Arc::new(Mutex::new(None)),
-        };
-
-        // Initialize volume from config
-        let config = AppConfig::load();
-        AUDIO_VOLUME.get_or_init(|| Mutex::new(config.volume));
-        MOUSE_AUDIO_VOLUME.get_or_init(|| Mutex::new(config.mouse_volume)); // Load soundpack from config
-        match super::soundpack_loader::load_soundpack(&context) {
-            Ok(_) => {}
-            Err(e) => eprintln!("❌ Failed to load initial soundpack: {}", e),
-        }
-
-        Ok(context)
+    // Cached config flag getters (no file I/O, safe to call in hot path)
+    pub fn is_sound_enabled(&self) -> bool {
+        ENABLE_SOUND.get()
+            .and_then(|v| v.lock().ok())
+            .map(|v| *v)
+            .unwrap_or(true)
     }
 
-    pub fn get_current_device_info(&self) -> Option<String> {
-        let config = AppConfig::load();
-        config.selected_audio_device
+    pub fn is_keyboard_sound_enabled(&self) -> bool {
+        ENABLE_KEYBOARD_SOUND.get()
+            .and_then(|v| v.lock().ok())
+            .map(|v| *v)
+            .unwrap_or(true)
     }
 
-    pub fn test_current_device(&self) -> bool {
-        let config = AppConfig::load();
-        match &config.selected_audio_device {
-            Some(device_id) => {
-                self.device_manager.test_output_device(device_id).unwrap_or(false)
-            }
-            None => true, // Default device is always considered available
+    pub fn is_mouse_sound_enabled(&self) -> bool {
+        ENABLE_MOUSE_SOUND.get()
+            .and_then(|v| v.lock().ok())
+            .map(|v| *v)
+            .unwrap_or(true)
+    }
+
+    pub fn set_sound_enabled(&self, enabled: bool) {
+        if let Some(global) = ENABLE_SOUND.get() {
+            *global.lock().unwrap() = enabled;
         }
+        persist(|config| {
+            config.enable_sound = enabled;
+        });
+        self.send(AudioCommand::SetSoundEnabled(enabled));
+    }
+
+    pub fn set_keyboard_sound_enabled(&self, enabled: bool) {
+        if let Some(global) = ENABLE_KEYBOARD_SOUND.get() {
+            *global.lock().unwrap() = enabled;
+        }
+        persist(|config| {
+            config.enable_keyboard_sound = enabled;
+        });
+        self.send(AudioCommand::SetKeyboardSoundEnabled(enabled));
+    }
+
+    pub fn set_mouse_sound_enabled(&self, enabled: bool) {
+        if let Some(global) = ENABLE_MOUSE_SOUND.get() {
+            *global.lock().unwrap() = enabled;
+        }
+        persist(|config| {
+            config.enable_mouse_sound = enabled;
+        });
+        self.send(AudioCommand::SetMouseSoundEnabled(enabled));
     }
 }

@@ -70,7 +70,7 @@ pub fn use_state_trigger() -> Callback<()> {
         // Refresh cache and trigger UI update
         if let Some(global_state) = GLOBAL_APP_STATE.get() {
             if let Ok(mut state) = global_state.lock() {
-                println!("🔄 Triggering cache refresh...");
+                crate::always_print!("🔄 Triggering cache refresh...");
                 state.refresh_cache();
             }
         }
@@ -85,61 +85,109 @@ pub fn use_state_trigger() -> Callback<()> {
 
 // Reload the current soundpacks from configuration
 pub fn reload_current_soundpacks(audio_ctx: &crate::libs::audio::AudioContext) {
-    let mut config = crate::state::config::AppConfig::load();
-    let mut config_changed = false; // Load keyboard soundpack
-    match
-        crate::libs::audio::soundpack_loader::load_keyboard_soundpack_with_cache_control(
-            audio_ctx,
-            &config.keyboard_soundpack,
-            false
-        )
-    {
-        Ok(_) =>
-            debug_print!(
-                "✅ Keyboard soundpack '{}' reloaded successfully",
-                config.keyboard_soundpack
-            ),
-        Err(e) => {
-            always_eprint!(
-                "❌ Failed to reload keyboard soundpack '{}': {}. Clearing selection.",
-                config.keyboard_soundpack,
-                e
-            );
-            config.keyboard_soundpack = "".to_string();
-            config_changed = true;
+    let config = crate::state::config_writer::current();
+
+    // Track if we need to update config (only for truly missing soundpacks)
+    // Don't clear config for temporary loading failures to prevent infinite loops
+
+    // Load keyboard soundpack (don't clear on error to prevent infinite reload loop)
+    if !config.keyboard_soundpack.is_empty() {
+        match
+            crate::libs::audio::soundpack_loader::load_keyboard_soundpack_with_cache_control(
+                audio_ctx,
+                &config.keyboard_soundpack,
+                false
+            )
+        {
+            Ok(_) =>
+                debug_print!(
+                    "✅ Keyboard soundpack '{}' reloaded successfully",
+                    config.keyboard_soundpack
+                ),
+            Err(e) => {
+                // Log error but don't clear config to prevent infinite loop
+                always_eprint!(
+                    "❌ Failed to reload keyboard soundpack '{}': {}",
+                    config.keyboard_soundpack,
+                    e
+                );
+                always_eprint!("   Keeping current selection to prevent infinite reload loop");
+            }
         }
-    } // Load mouse soundpack
-    match
-        crate::libs::audio::soundpack_loader::load_mouse_soundpack_with_cache_control(
-            audio_ctx,
-            &config.mouse_soundpack,
-            false
-        )
-    {
-        Ok(_) =>
-            debug_print!("✅ Mouse soundpack '{}' reloaded successfully", config.mouse_soundpack),
-        Err(e) => {
-            always_eprint!(
-                "❌ Failed to reload mouse soundpack '{}': {}. Clearing selection.",
-                config.mouse_soundpack,
-                e
-            );
-            config.mouse_soundpack = "".to_string();
-            config_changed = true;
+    }
+
+    // Load mouse soundpack (don't clear on error to prevent infinite reload loop)
+    if !config.mouse_soundpack.is_empty() {
+        match
+            crate::libs::audio::soundpack_loader::load_mouse_soundpack_with_cache_control(
+                audio_ctx,
+                &config.mouse_soundpack,
+                false
+            )
+        {
+            Ok(_) =>
+                debug_print!("✅ Mouse soundpack '{}' reloaded successfully", config.mouse_soundpack),
+            Err(e) => {
+                // Log error but don't clear config to prevent infinite loop
+                always_eprint!(
+                    "❌ Failed to reload mouse soundpack '{}': {}",
+                    config.mouse_soundpack,
+                    e
+                );
+                always_eprint!("   Keeping current selection to prevent infinite reload loop");
+            }
         }
-    } // Save config if any changes were made
-    if config_changed {
-        let _ = config.save();
-        debug_print!("💾 Config updated due to failed soundpack loads");
     }
 }
 
 // Initialize the app state - call this once at startup
 pub fn init_app_state() {
     if GLOBAL_APP_STATE.get().is_none() {
-        println!("📝 Initializing global app state (mutex)...");
-        let _ = GLOBAL_APP_STATE.set(Mutex::new(AppState::new()));
+        crate::always_print!("📝 Initializing global app state (mutex)...");
+        let state = AppState::new();
+        record_known_soundpacks(&state);
+        let _ = GLOBAL_APP_STATE.set(Mutex::new(state));
     }
+}
+
+/// Gives every pack in the library an "added at" timestamp, so the lists can
+/// sort by it and new arrivals can be told apart from the rest.
+///
+/// On the first run after upgrading this stamps the whole library at once and
+/// marks it seen, so nobody opens the app to find every pack badged as new.
+/// Packs that appear later - imported, or dropped into the folder by hand -
+/// are stamped by the same path but keep their badge.
+fn record_known_soundpacks(state: &AppState) {
+    let folder_paths: Vec<String> = state.optimized_cache.soundpacks
+        .values()
+        .map(|pack| pack.folder_path.clone())
+        .filter(|path| !path.is_empty())
+        .collect();
+
+    if folder_paths.is_empty() {
+        return;
+    }
+
+    crate::state::config_writer::apply(|config| {
+        let first_run = config.soundpack_added_at.is_empty();
+        if first_run {
+            crate::state::soundpack_library::backfill_existing(
+                &mut config.soundpack_added_at,
+                &mut config.soundpacks_seen,
+                &folder_paths
+            );
+            return;
+        }
+
+        // Later runs: anything without a timestamp arrived since the last
+        // launch, so it is stamped and left unseen to earn a badge.
+        for folder_path in &folder_paths {
+            crate::state::soundpack_library::mark_added(
+                &mut config.soundpack_added_at,
+                folder_path
+            );
+        }
+    });
 }
 
 // Global update state
@@ -174,12 +222,12 @@ pub fn set_update_info(update_info: Option<crate::utils::auto_updater::UpdateInf
 // Initialize update state - call this once at startup
 pub fn init_update_state() {
     if GLOBAL_UPDATE_STATE.get().is_none() {
-        println!("📝 Initializing global update state...");
+        crate::always_print!("📝 Initializing global update state...");
         let _ = GLOBAL_UPDATE_STATE.set(Mutex::new(None));
 
         // Load saved update info from config if available
         if let Some(saved_update) = crate::utils::auto_updater::get_saved_update_info() {
-            println!(
+            crate::always_print!(
                 "📦 Found saved update info: {} -> {}",
                 saved_update.current_version,
                 saved_update.latest_version
